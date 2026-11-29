@@ -360,6 +360,8 @@ button:disabled{cursor:default;opacity:.5}
       </div>
 
       <div class="notice err" id="err" hidden><span id="err-text"></span><button data-act="dismissError">✕</button></div>
+      <div class="notice" id="pulse" hidden><span>у вас стоит pulsesync. он будет писать «мод не установлен» — так он видит патч f_ckcensor, это нормально. не нажимайте там «установить»: это сотрёт патч, и замены перестанут работать. если нажали — поставьте патч здесь заново.</span></div>
+      <div class="notice" id="pulse-addon" hidden><span>в pulsesync установлен аддон fckcensor. если он включён, выключите его: он тоже подменяет треки и мешает f_ckcensor.</span></div>
       <div class="notice" id="unreach" hidden><span>хранилище замен недоступно — сейчас играют зацензуренные версии. если github заблокирован, включите vpn.</span></div>
 
       <div class="np">
@@ -694,6 +696,8 @@ function render() {
   $('err').hidden = !s.error;
   $('err-text').textContent = s.error || '';
   $('unreach').hidden = !(s.connected && !s.reachable);
+  $('pulse').hidden = !s.pulseSync;
+  $('pulse-addon').hidden = !(s.pulseSync && s.pulseSyncAddon);
 
   const np = s.nowPlaying;
   const key = np ? [np.title, np.artist, np.artwork].join('|') : '';

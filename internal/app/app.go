@@ -46,21 +46,23 @@ type App struct {
 	likes  *store.Likes
 	script string
 
-	mu         sync.Mutex
-	listeners  map[int]func()
-	nextID     int
-	busy       string
-	lastErr    string
-	ymDir      string
-	ymVersion  string
+	mu        sync.Mutex
+	listeners map[int]func()
+	nextID    int
+	busy      string
+	lastErr   string
+	ymDir     string
+	ymVersion string
 	// patchKey — размеры и время изменения файлов клиента при последней проверке патча
 	patchKey string
-	patch      Patch
-	lastSync   time.Time
-	listCount  int
-	reachable  bool
-	nowPlaying   *ipc.NowPlaying
-	nowPlayingAt time.Time
+	patch    Patch
+	// PulseSync-mod в клиенте и аддон FckCensor в PulseSync — для предупреждений в окне
+	pulseMod, pulseAddon bool
+	lastSync             time.Time
+	listCount            int
+	reachable            bool
+	nowPlaying           *ipc.NowPlaying
+	nowPlayingAt         time.Time
 	// lastPlayed — последний трек, записанный в историю по «сейчас играет»
 	lastPlayed string
 	// watchSent — когда клиенту последний раз отдали список сообщений на проверку
@@ -145,11 +147,22 @@ func (a *App) RefreshPatch() {
 	}
 	// Файлы клиента не менялись — патч в том же состоянии. Проверка читает сотни мегабайт
 	// (asar и exe клиента), а watchPatch зовёт её каждую минуту
+	// PulseSync проверяем всегда: это пара маленьких файлов, а аддон ставят и убирают
+	// без изменения файлов клиента
+	mod, addon := pulseSyncMod(dir), false
+	if mod {
+		addon = pulseSyncAddon()
+	}
 	key := patchFilesKey(dir)
 	a.mu.Lock()
 	same := key != "" && key == a.patchKey
+	pulseDiff := a.pulseMod != mod || a.pulseAddon != addon
+	a.pulseMod, a.pulseAddon = mod, addon
 	a.mu.Unlock()
 	if same {
+		if pulseDiff {
+			a.changed()
+		}
 		return
 	}
 	patch, version := PatchNoYM, ""
@@ -173,7 +186,7 @@ func (a *App) RefreshPatch() {
 
 	a.mu.Lock()
 	a.patchKey = key
-	diff := a.ymDir != dir || a.patch != patch || a.ymVersion != version
+	diff := pulseDiff || a.ymDir != dir || a.patch != patch || a.ymVersion != version
 	broke := a.patch == PatchOK && PatchProblem(patch)
 	a.ymDir, a.patch, a.ymVersion = dir, patch, version
 	cb := a.OnPatchProblem
@@ -642,11 +655,15 @@ type State struct {
 	YMDir     string `json:"ymDir"`
 	YMVersion string `json:"ymVersion"`
 	Patch     Patch  `json:"patch"`
-	Connected bool   `json:"connected"`
-	Enabled   bool   `json:"enabled"`
-	Busy      string `json:"busy"`
-	Error     string `json:"error"`
-	ListCount int    `json:"listCount"`
+	// PulseSync — клиент с PulseSync-mod: он считает патч F_ckCensor повреждением своего мода
+	PulseSync bool `json:"pulseSync"`
+	// PulseSyncAddon — в PulseSync установлен аддон FckCensor, он мешает патчу
+	PulseSyncAddon bool   `json:"pulseSyncAddon"`
+	Connected      bool   `json:"connected"`
+	Enabled        bool   `json:"enabled"`
+	Busy           string `json:"busy"`
+	Error          string `json:"error"`
+	ListCount      int    `json:"listCount"`
 	// ListReloading — Яндекс Музыка загружает свежие списки по просьбе пользователя
 	ListReloading bool `json:"listReloading"`
 	// ListReloadError — почему последнее обновление списка не удалось (пусто — удалось)
@@ -676,6 +693,8 @@ func (a *App) Snapshot() State {
 		YMDir:           a.ymDir,
 		YMVersion:       a.ymVersion,
 		Patch:           a.patch,
+		PulseSync:       a.pulseMod,
+		PulseSyncAddon:  a.pulseAddon,
 		Connected:       time.Since(a.lastSync) < connectedTimeout,
 		Enabled:         s.Enabled,
 		Busy:            a.busy,

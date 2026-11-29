@@ -44,6 +44,93 @@
     } catch(_) {}
     log('скрипт загружен в главный процесс, electron', process.versions.electron);
 
+    // ---- PulseSync-mod ----
+    // Мод отменяет запросы к адресам вне своего списка разрешённых (ERR_BLOCKED_BY_CLIENT):
+    // без этого не загружаются список замен и звук, не уходят сообщения о цензуре.
+    // Добавляем только свои адреса и возвращаем их, если мод сбросил динамический список.
+    // В обычном клиенте модуля нет — блок ничего не делает.
+    // Идею и первый вариант прислал makxis (issue #5).
+    const PULSESYNC_ALLOWED_URLS = [
+        'https://api.github.com/repos/fcensor-data/',
+        'https://raw.githubusercontent.com/fcensor-data/',
+        'https://pzomqvgckpgkshxhpite.supabase.co/rest/v1/',
+        'https://mrqlfhiqjinueibsxnof.supabase.co/rest/v1/',
+    ];
+    const PULSESYNC_CORS_MODULE = './lib/handlers/handleHeadersReceived/corsHandler.js';
+    const PULSESYNC_CORS_SUFFIX = require('path').join('handleHeadersReceived', 'corsHandler.js');
+    let pulseSyncCors = null;
+    let pulseSyncSearched = false;  // проверяли ли клиент на мод
+    let pulseSyncInstalled = false; // в клиенте есть файл, который мод кладёт рядом с app.asar
+    let pulseSyncNoWrap = false;    // свойство мода не переписать — следим за сбросом только по таймеру
+    const pulseSyncWarned = {};
+    function pulseSyncWarn(key, ...args) {
+        if (pulseSyncWarned[key]) return;
+        pulseSyncWarned[key] = true;
+        log(...args);
+    }
+    // Нужен тот экземпляр модуля, который использует сам мод, — его список он и проверяет.
+    // Уже загруженный ищем в require.cache: так переживём, если мод переложит файлы.
+    // Не загружен — подключаем по пути рядом с главным файлом: тот же файл попадёт в тот же кэш
+    function findPulseSyncCors() {
+        for (const file of Object.keys(require.cache)) {
+            if (file.endsWith(PULSESYNC_CORS_SUFFIX)) return require.cache[file].exports;
+        }
+        try { return require(PULSESYNC_CORS_MODULE); } catch (_) { return null; }
+    }
+    function addMissingPulseSyncUrls() {
+        const have = new Set(pulseSyncCors.getAllowedUrls());
+        const missing = PULSESYNC_ALLOWED_URLS.filter((u) => !have.has(u));
+        if (missing.length) pulseSyncCors.addAllowedUrls(missing);
+    }
+    // мод заменяет динамический список целиком (setAllowedUrls) — наши адреса возвращаем
+    // сразу после этого: иначе до следующей проверки по таймеру запросы к базе отменялись бы
+    function wrapPulseSyncReset() {
+        const set = pulseSyncCors.setAllowedUrls;
+        if (pulseSyncNoWrap || typeof set !== 'function' || set.__fkc) return;
+        const wrapped = function() {
+            const r = set.apply(this, arguments);
+            try { addMissingPulseSyncUrls(); } catch (_) {}
+            return r;
+        };
+        wrapped.__fkc = true;
+        try { pulseSyncCors.setAllowedUrls = wrapped; } catch (_) {}
+        if (pulseSyncCors.setAllowedUrls !== wrapped) {
+            pulseSyncNoWrap = true;
+            pulseSyncWarn('wrap', 'PulseSync-mod: сброс списка адресов отследить нельзя — проверяю раз в', APP_SYNC_MS / 1000, 'с');
+        }
+    }
+    function ensurePulseSyncAllowlist() {
+        if (!pulseSyncCors) {
+            if (!pulseSyncSearched) {
+                pulseSyncSearched = true;
+                try {
+                    const asar = require('electron').app.getAppPath();
+                    pulseSyncInstalled = require('fs').existsSync(require('path').join(asar + '.unpacked', '.pulsesync_unpacked_checksum'));
+                } catch (_) {}
+            } else if (!pulseSyncInstalled) {
+                return; // обычный клиент: искали один раз
+            }
+            pulseSyncCors = findPulseSyncCors();
+            if (!pulseSyncCors) {
+                // мод есть, а его списка нет — ищем снова при следующей проверке
+                if (pulseSyncInstalled) pulseSyncWarn('missing', 'PulseSync-mod установлен, но его список разрешённых адресов не найден — база замен может не загрузиться');
+                return;
+            }
+            log('PulseSync-mod: найден, разрешаю адреса базы замен');
+        }
+        try {
+            if (typeof pulseSyncCors.getAllowedUrls !== 'function' || typeof pulseSyncCors.addAllowedUrls !== 'function') {
+                throw new Error('у мода изменился список разрешённых адресов');
+            }
+            addMissingPulseSyncUrls();
+        } catch (e) {
+            pulseSyncWarn('add', 'PulseSync-mod: не получилось разрешить адреса:', e.message);
+            return;
+        }
+        // после добавления и отдельно: если обёртка не встанет, адреса всё равно уже добавлены
+        try { wrapPulseSyncReset(); } catch (_) {}
+    }
+
     function compareVersions(a, b) {
         const pa = a.split('.').map(Number);
         const pb = b.split('.').map(Number);
@@ -3941,6 +4028,52 @@
         window.__fkcEvents.push({ trackId: id, url, cover, title, artist });
     }
 
+    // Пакетный getFileInfoBatch — предзагрузка следующих треков очереди: плеер заранее ставит
+    // звук в аудиоэлемент и потом просто запускает его, getFileInfo для трека уже не зовёт.
+    // Событие замены (лог, «последние замены» и статистика в программе) отправляем, когда
+    // такой трек правда начал играть, — не при предзагрузке: до него могут и не дойти
+    const preloaded = new Map(); // trackId -> адрес замены, в порядке предзагрузки
+    const PRELOADED_MAX = 100;   // пропущенные треки очереди так и остаются — старые выбрасываем
+    function rememberPreloaded(id, url) {
+        preloaded.delete(id);
+        preloaded.set(id, url);
+        while (preloaded.size > PRELOADED_MAX) preloaded.delete(preloaded.keys().next().value);
+    }
+    // Плеер дописывает к адресу свои параметры (?vsid=…, #t=0). Сравниваем адрес целиком:
+    // в адресах хранилищ нет расширения, и .../tracks/123 — начало .../tracks/1234
+    function sameAudio(src, url) {
+        return src === url || (src.startsWith(url) && '?&#'.includes(src.charAt(url.length)));
+    }
+    // Какой адрес элемент уже играл: play() зовут и на продолжении после паузы,
+    // и это не новый запуск трека — второй раз его не считаем
+    const lastSrc = new WeakMap();
+    const watched = new WeakSet();
+    const origPlay = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function() {
+        try {
+            // src меняется сразу при смене трека, а currentSrc — только когда браузер выберет
+            // источник: сразу после src = …; play() в currentSrc ещё прошлый трек.
+            // currentSrc — запасной вариант, если адрес задан через <source>
+            const src = String(this.src || this.currentSrc || '');
+            if (!watched.has(this)) {
+                watched.add(this);
+                // доиграл до конца — следующий запуск того же адреса уже новое прослушивание
+                // (повтор трека или плейлиста); пауза сюда не попадает
+                this.addEventListener('ended', () => lastSrc.delete(this));
+            }
+            if (src && lastSrc.get(this) !== src) {
+                lastSrc.set(this, src);
+                const hits = [];
+                for (const [id, url] of preloaded) if (sameAudio(src, url)) hits.push(id);
+                // один файл у нескольких треков — какой из них играет, по адресу не понять:
+                // лучше не записать замену, чем записать чужой трек
+                if (hits.length === 1) noteReplaced(hits[0], preloaded.get(hits[0]));
+                hits.forEach((id) => preloaded.delete(id));
+            }
+        } catch (_) {}
+        return origPlay.apply(this, arguments);
+    };
+
     function patchResource(proto) {
         if (proto.__fkcPatched) return false;
         proto.__fkcPatched = true;
@@ -3957,6 +4090,7 @@
             if (!isCustomId(trackId)) {
                 try { res = await origSingle.call(this, params, ...rest); } catch(_) {}
             }
+            preloaded.delete(String(trackId));
             noteReplaced(trackId, url);
             if (res) {
                 const field = 'fileInfo' in res ? 'fileInfo' : 'downloadInfo';
@@ -3995,6 +4129,7 @@
                     const i = list.findIndex((d) => d && String(d.trackId) === id);
                     const di = makeDownloadInfo(i >= 0 ? list[i] : null, id, url, params.quality);
                     if (i >= 0) list[i] = di; else list.push(di);
+                    rememberPreloaded(id, url);
                 }
                 return Object.assign({}, res, { [field]: list });
             };
@@ -4398,6 +4533,9 @@
     }
 
     function init() {
+        // до первых запросов: иначе PulseSync-mod успеет отменить загрузку списка
+        ensurePulseSyncAllowlist();
+        setInterval(ensurePulseSyncAllowlist, APP_SYNC_MS);
         // первый обмен с программой — до встраивания в окно: так окно сразу получит лайки,
         // которые хранит программа, и «Мне нравится» при запуске будет полным
         // при запуске — в обход кэша CDN: иначе до 5 минут после публикации приходит прежний список
