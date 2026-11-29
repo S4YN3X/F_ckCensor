@@ -49,6 +49,7 @@ static void fkcActivate(void *win) {
 import "C"
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"flag"
@@ -58,6 +59,7 @@ import (
 	"os"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	webview "github.com/webview/webview_go"
@@ -69,6 +71,12 @@ const (
 	width, height             = 980, 640
 	minWidth, minHeight       = 760, 560
 	splashWidth, splashHeight = 280, 300 // заставка с обновлением — как в Windows
+
+	// ответ /wait приходит не позже чем через waitMax (20 с) — ждём с большим запасом
+	waitClientTimeout = 60 * time.Second
+	// столько ошибок связи подряд — значит, программа закрылась; одиночная ошибка
+	// (сон Mac, задержка) окно не закрывает
+	waitMaxFailures = 3
 )
 
 // RunWindowProcess — точка входа процесса окна (флаг --window).
@@ -76,11 +84,13 @@ func RunWindowProcess(args []string) {
 	runtime.LockOSThread()
 	fs := flag.NewFlagSet("window", flag.ContinueOnError)
 	port := fs.Int("ui-port", 0, "")
-	token := fs.String("ui-token", "", "")
 	zoom := fs.Float64("ui-zoom", 1, "")
 	update := fs.Bool("ui-update", false, "")
 	_ = fs.Parse(args)
-	if *port == 0 || *token == "" {
+	// токен — первой строкой stdin (см. Window.Show): в аргументах его увидели бы другие пользователи
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	token := strings.TrimSpace(line)
+	if *port == 0 || token == "" {
 		fmt.Fprintln(os.Stderr, "[ui] окно запущено без связи с программой")
 		return
 	}
@@ -93,7 +103,7 @@ func RunWindowProcess(args []string) {
 			rd = bytes.NewReader(b)
 		}
 		req, _ := http.NewRequest("POST", base+path, rd)
-		req.Header.Set("X-Token", *token)
+		req.Header.Set("X-Token", token)
 		resp, err := client.Do(req)
 		if err != nil {
 			return nil, err
@@ -174,17 +184,29 @@ document.addEventListener('DOMContentLoaded', function () {
 
 	// обновления от программы: новое состояние, сообщения, «на передний план», «закрыться»
 	go func() {
-		seq, focus := -1, 0
-		long := &http.Client{Timeout: 40 * time.Second}
+		// focus = -1 — ещё не знаем значение программы: первый ответ окно наверх не выводит,
+		// а любое следующее изменение (в том числе первое нажатие «открыть») — выводит
+		seq, focus := -1, -1
+		long := &http.Client{Timeout: waitClientTimeout}
+		failures := 0
 		for {
 			req, _ := http.NewRequest("GET", base+"/wait?seq="+strconv.Itoa(seq)+"&focus="+strconv.Itoa(focus), nil)
-			req.Header.Set("X-Token", *token)
+			req.Header.Set("X-Token", token)
 			resp, err := long.Do(req)
-			if err != nil {
-				// программа закрылась — закрываем и окно
-				w.Dispatch(w.Terminate)
-				return
+			if err == nil && resp.StatusCode != 200 {
+				resp.Body.Close()
+				err = fmt.Errorf("программа ответила %d", resp.StatusCode)
 			}
+			if err != nil {
+				// несколько ошибок подряд — программа закрылась, закрываем и окно
+				if failures++; failures >= waitMaxFailures {
+					w.Dispatch(w.Terminate)
+					return
+				}
+				time.Sleep(time.Second)
+				continue
+			}
+			failures = 0
 			var r struct {
 				Seq    int             `json:"seq"`
 				Focus  int             `json:"focus"`
@@ -198,7 +220,7 @@ document.addEventListener('DOMContentLoaded', function () {
 				w.Dispatch(w.Terminate)
 				return
 			}
-			raise := r.Focus != focus && focus != 0
+			raise := focus >= 0 && r.Focus != focus
 			seq, focus = r.Seq, r.Focus
 			state, toasts := r.State, r.Toasts
 			w.Dispatch(func() {

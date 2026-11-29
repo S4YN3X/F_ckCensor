@@ -1,7 +1,8 @@
 // Окно программы на macOS. Трей (systray) и окно (WKWebView) на Mac не уживаются в одном
 // процессе: обоим нужен главный цикл Cocoa. Поэтому окно — отдельный процесс той же программы
 // (флаг --window, см. RunWindowProcess), а этот процесс отдаёт ему состояние и принимает
-// действия по локальной связи: 127.0.0.1, случайный порт, токен в аргументах.
+// действия по локальной связи: 127.0.0.1, случайный порт и токен. Токен окно получает через
+// stdin, а не в аргументах: командную строку процесса видят другие пользователи Mac (ps).
 package ui
 
 import (
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,15 +30,18 @@ type Window struct {
 	// OnClosed вызывается после закрытия окна пользователем.
 	OnClosed func()
 
-	mu      sync.Mutex
-	cond    *sync.Cond
-	proc    *os.Process
-	port    int
-	token   string
-	seq     int      // растёт при каждом изменении состояния
-	focus   int      // растёт, когда окно надо вывести на передний план
-	closing bool     // окно просят закрыть
-	toasts  []string // сообщения для окна, ещё не отданные ему
+	serveMu sync.Mutex // локальная связь запускается один раз, даже если Show зовут одновременно
+
+	mu       sync.Mutex
+	cond     *sync.Cond
+	proc     *os.Process
+	starting bool // процесс окна запускается: второй Show не должен открыть второе окно
+	port     int
+	token    string
+	seq      int      // растёт при каждом изменении состояния
+	focus    int      // растёт, когда окно надо вывести на передний план
+	closing  bool     // окно просят закрыть
+	toasts   []string // сообщения для окна, ещё не отданные ему
 }
 
 func New(a *app.App) *Window {
@@ -58,28 +63,46 @@ func (w *Window) Show() {
 		w.mu.Unlock()
 		return
 	}
+	if w.starting {
+		// окно уже открывается и появится на переднем плане само
+		w.mu.Unlock()
+		return
+	}
+	w.starting = true
 	w.closing = false
+	port, token := w.port, w.token
 	w.mu.Unlock()
+	started := false
+	defer func() {
+		if !started {
+			w.mu.Lock()
+			w.starting = false
+			w.mu.Unlock()
+		}
+	}()
 
 	exe, err := os.Executable()
 	if err != nil {
 		return
 	}
 	args := []string{"--window",
-		"--ui-port", strconv.Itoa(w.port), "--ui-token", w.token,
+		"--ui-port", strconv.Itoa(port),
 		"--ui-zoom", strconv.FormatFloat(w.app.Settings().Zoom(), 'f', 2, 64)}
 	// первое окно после запуска открывается заставкой: на ней проверяется обновление, как в Windows
 	if w.app.TakeStartupUpdate() {
 		args = append(args, "--ui-update")
 	}
 	cmd := exec.Command(exe, args...)
+	cmd.Stdin = strings.NewReader(token + "\n")
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, "[ui] окно не запустилось:", err)
 		return
 	}
+	started = true
 	w.mu.Lock()
 	w.proc = cmd.Process
+	w.starting = false
 	w.mu.Unlock()
 	go func() {
 		_ = cmd.Wait()
@@ -121,14 +144,16 @@ func (w *Window) toast(msg string) {
 	w.mu.Unlock()
 }
 
-// serve запускает локальную связь для окна (один раз).
+// serve запускает локальную связь для окна (один раз). Не вышло — попробует при следующем Show.
 func (w *Window) serve() error {
+	w.serveMu.Lock()
+	defer w.serveMu.Unlock()
 	w.mu.Lock()
-	if w.port != 0 {
-		w.mu.Unlock()
+	running := w.port != 0
+	w.mu.Unlock()
+	if running {
 		return nil
 	}
-	w.mu.Unlock()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return err
@@ -144,13 +169,6 @@ func (w *Window) serve() error {
 		w.cond.Broadcast()
 		w.mu.Unlock()
 	})
-	// ждущие /wait просыпаются хотя бы раз в 20 секунд — чтобы ответить «ничего нового»
-	go func() {
-		for range time.Tick(20 * time.Second) {
-			w.cond.Broadcast()
-		}
-	}()
-
 	mux := http.NewServeMux()
 	auth := func(h http.HandlerFunc) http.HandlerFunc {
 		return func(rw http.ResponseWriter, r *http.Request) {
@@ -179,7 +197,16 @@ func (w *Window) serve() error {
 	mux.HandleFunc("/wait", auth(func(rw http.ResponseWriter, r *http.Request) {
 		seen, _ := strconv.Atoi(r.URL.Query().Get("seq"))
 		focus, _ := strconv.Atoi(r.URL.Query().Get("focus"))
-		deadline := time.Now().Add(20 * time.Second)
+		// «ничего нового» — не позже чем через waitMax: у каждого запроса свой будильник.
+		// Общий таймер раз в 20 секунд будил ждущих не вовремя, и запрос мог длиться почти
+		// 40 секунд — столько же, сколько окно готово ждать ответа
+		deadline := time.Now().Add(waitMax)
+		alarm := time.AfterFunc(waitMax, func() {
+			w.mu.Lock()
+			w.cond.Broadcast()
+			w.mu.Unlock()
+		})
+		defer alarm.Stop()
 		w.mu.Lock()
 		for w.seq == seen && w.focus == focus && !w.closing && len(w.toasts) == 0 && time.Now().Before(deadline) {
 			w.cond.Wait()
@@ -196,6 +223,9 @@ func (w *Window) serve() error {
 	go func() { _ = http.Serve(ln, mux) }()
 	return nil
 }
+
+// waitMax — сколько /wait держит запрос без новостей. Окно ждёт ответа заметно дольше (waitClientTimeout).
+const waitMax = 20 * time.Second
 
 // action выполняет команду из интерфейса — как в окне Windows, без вещей своей рамки окна.
 func (w *Window) action(name string, arg json.RawMessage) error {
