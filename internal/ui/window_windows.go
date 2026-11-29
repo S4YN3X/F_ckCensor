@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jchv/go-webview2"
+	"golang.org/x/sys/windows"
 
 	"github.com/S4YN3X/F_ckCensor/assets"
 	"github.com/S4YN3X/F_ckCensor/internal/app"
@@ -24,6 +25,12 @@ const (
 	minWidth, minHeight = 760, 560
 	// заставка при открытии: маленькое окно без рамки, потом оно становится обычным
 	splashWidth, splashHeight = 280, 300
+	// pushTimeout — сколько обновление окна может быть «в пути». Dispatch идёт через
+	// PostThreadMessage, а такие сообщения Windows теряет, пока окно в модальном цикле
+	// (перетаскивание, сворачивание): дольше — считаем потерянным и отправляем заново
+	pushTimeout = 2 * time.Second
+	// установщик среды WebView2 от Microsoft (Evergreen Bootstrapper)
+	webView2URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
 )
 
 // Window — единственное окно программы. Создаётся при открытии и
@@ -43,6 +50,8 @@ type Window struct {
 	minimized bool
 	// pendingSince — когда ушло ещё не обработанное обновление окна (ноль — ничего не в пути)
 	pendingSince time.Time
+	// noWebView — открыто сообщение «нет WebView2»: повторные «открыть» второе не показывают
+	noWebView bool
 }
 
 func New(a *app.App) *Window { return &Window{app: a} }
@@ -51,13 +60,16 @@ func New(a *app.App) *Window { return &Window{app: a} }
 func (w *Window) Show() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	// окно могли открыть свёрнутым (ShowMinimized), а страница его ещё не показала: раз
+	// пользователь сам просит открыть — показываем обычным, а не кнопкой на панели задач
+	w.minimized = false
 	if w.wv != nil {
 		wv, hwnd := w.wv, w.hwnd
 		wv.Dispatch(func() { winutil.BringToFront(hwnd) })
 		return
 	}
 	if !w.starting {
-		w.starting, w.minimized = true, false
+		w.starting = true
 		go w.run()
 	}
 }
@@ -144,6 +156,11 @@ func (w *Window) run() {
 		w.mu.Lock()
 		w.starting = false
 		w.mu.Unlock()
+		// заставка с обновлением не показалась — проверку получит следующее открытое окно
+		if update {
+			w.app.ReturnStartupUpdate()
+		}
+		w.explainNoWebView(minimized)
 		return
 	}
 	hwnd := uintptr(wv.Window())
@@ -200,6 +217,37 @@ func (w *Window) run() {
 	}
 }
 
+// explainNoWebView говорит пользователю, почему окно не открылось: без среды WebView2 окна нет,
+// а программа остаётся в трее. Свёрнутое окно открывала сама программа — тогда только
+// уведомление, без окна поверх работы.
+func (w *Window) explainNoWebView(minimized bool) {
+	const title = "F_ckCensor: окно не открывается"
+	if minimized {
+		winutil.Notify(title, "не установлена среда Microsoft WebView2. откройте F_ckCensor из трея — подскажем, как её поставить.")
+		return
+	}
+	w.mu.Lock()
+	if w.noWebView {
+		w.mu.Unlock()
+		return
+	}
+	w.noWebView = true
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		w.noWebView = false
+		w.mu.Unlock()
+	}()
+	text, _ := windows.UTF16PtrFromString("Для окна программы нужна среда Microsoft WebView2, а её нет на этом компьютере. " +
+		"Замены треков работают и без окна — программа остаётся в трее.\n\n" +
+		"Открыть страницу загрузки WebView2? После установки откройте окно снова.")
+	caption, _ := windows.UTF16PtrFromString(title)
+	const mbYesNo, mbIconWarning, mbSetForeground, idYes = 0x4, 0x30, 0x10000, 6
+	if r, _ := windows.MessageBox(0, text, caption, mbYesNo|mbIconWarning|mbSetForeground); r == idYes {
+		_ = winutil.OpenLink(webView2URL)
+	}
+}
+
 // px переводит размер вёрстки в пиксели экрана: масштаб Windows и масштаб интерфейса из настроек.
 func (w *Window) px(n int) int {
 	return int(float64(winutil.Scale(n)) * w.app.Settings().Zoom())
@@ -223,15 +271,16 @@ func windowBg(dark bool) uint32 {
 }
 
 // schedulePush отправляет состояние в окно, склеивая частые изменения в одно обновление.
+// Обновление берёт состояние в момент отправки в окно, поэтому изменения, пришедшие, пока оно
+// «в пути», попадут в него же.
 func (w *Window) schedulePush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	// Dispatch идёт через PostThreadMessage, а такие сообщения Windows теряет, пока окно
-	// в модальном цикле (перетаскивание, сворачивание). Поэтому «в пути» не дольше 2 секунд.
-	if w.wv == nil || (!w.pendingSince.IsZero() && time.Since(w.pendingSince) < 2*time.Second) {
+	if w.wv == nil || (!w.pendingSince.IsZero() && time.Since(w.pendingSince) < pushTimeout) {
 		return
 	}
-	w.pendingSince = time.Now()
+	sent := time.Now()
+	w.pendingSince = sent
 	wv := w.wv
 	wv.Dispatch(func() {
 		w.mu.Lock()
@@ -240,6 +289,17 @@ func (w *Window) schedulePush() {
 		raw, err := json.Marshal(w.app.Snapshot())
 		if err == nil {
 			wv.Eval("window.fkcPush && window.fkcPush(" + string(raw) + ")")
+		}
+	})
+	// Сообщение потерялось (окно перетаскивали) — без повтора окно так и показывало бы
+	// старое состояние, пока не случится следующее изменение. Не дошло за pushTimeout —
+	// отправляем ещё раз; дошло позже — лишнее обновление ничему не вредит
+	time.AfterFunc(pushTimeout, func() {
+		w.mu.Lock()
+		lost := w.wv == wv && w.pendingSince.Equal(sent)
+		w.mu.Unlock()
+		if lost {
+			w.schedulePush()
 		}
 	})
 }

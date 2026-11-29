@@ -82,6 +82,14 @@ func (a *App) TakeStartupUpdate() bool {
 	return true
 }
 
+// ReturnStartupUpdate возвращает проверку обновления при запуске, если окно с заставкой
+// так и не открылось (например, нет WebView2): её покажет следующее открытое окно.
+func (a *App) ReturnStartupUpdate() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.startupTaken = false
+}
+
 // RunStartupUpdate начинает проверку; заставка вызывает его, когда уже показана.
 func (a *App) RunStartupUpdate() {
 	a.mu.Lock()
