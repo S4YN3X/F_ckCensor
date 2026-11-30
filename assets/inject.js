@@ -2866,10 +2866,11 @@
         return id;
     }
 
-    // источники сборки: «Мне нравится» и альбом. Возвращают треки по порядку: { id, albumId, dto }
-    async function likesSource(uid) {
-        // через подмену: в ответ уже вернутся удалённые и свои лайки, на своих местах
-        const lk = await apiJSON('users/' + uid + '/playlists/3?richTracks=true&_t=' + Date.now());
+    // источники сборки: «Мне нравится», свой плейлист и альбом. Возвращают треки по порядку: { id, albumId, dto }
+    const likesSource = (uid) => playlistSource(uid, 3);
+    async function playlistSource(uid, kind) {
+        // через подмену: в ответ уже вернутся удалённые и (для «Мне нравится») свои лайки, на своих местах
+        const lk = await apiJSON('users/' + uid + '/playlists/' + kind + '?richTracks=true&_t=' + Date.now());
         const entries = (lk && lk.tracks) || [];
         const missing = entries.filter((e) => e && (!e.track || !e.track.title)).map((e) => String(idOf(e)));
         const fetched = new Map();
@@ -2910,8 +2911,40 @@
         return alive;
     }
 
+    // Свои плейлисты пользователя: playlistUuid → { kind, title, cover }. Кнопка «Собрать без цензуры»
+    // появляется только у своих плейлистов (чужой трек-лист в свой аккаунт не собираем) и не у
+    // самих собранных «… (*)», чтобы не собирать сборку из сборки
+    let ownPlaylists = null, ownPlaylistsLoading = null, ownPlaylistsAt = 0;
+    const plCoverUri = (pl) => (pl && pl.cover && pl.cover.type === 'pic' && pl.cover.uri) || (pl && pl.ogImage) || '';
+    function loadOwnPlaylists() {
+        if (ownPlaylistsLoading) return ownPlaylistsLoading;
+        ownPlaylistsAt = Date.now();
+        ownPlaylistsLoading = (async () => {
+            const uid = await selfUid();
+            if (!uid) return ownPlaylists;
+            const lists = await apiJSON('users/' + uid + '/playlists/list');
+            const built = new Set(Object.values(ugcPlaylistKinds()).map(Number));
+            const out = {};
+            for (const pl of lists || []) {
+                if (!pl || !pl.playlistUuid || pl.kind === 3 || built.has(pl.kind) || (pl.title || '').endsWith(' (*)')) continue;
+                out[pl.playlistUuid] = { kind: pl.kind, title: pl.title || 'Плейлист', cover: plCoverUri(pl) };
+            }
+            ownPlaylists = out;
+            return out;
+        })().catch(() => ownPlaylists).finally(() => { ownPlaylistsLoading = null; });
+        return ownPlaylistsLoading;
+    }
+    // синхронно для кнопки: известен — отдаём, неизвестен — догружаем список (не чаще раза в 10 с)
+    function ownPlaylistByUuid(uuid) {
+        if (!uuid) return null;
+        const hit = ownPlaylists && ownPlaylists[uuid];
+        if (hit) return hit;
+        if (Date.now() - ownPlaylistsAt > 10000) loadOwnPlaylists().then((m) => { if (m && m[uuid]) injectUncensoredButton(); });
+        return null;
+    }
+
     // сборка плейлиста key/title из треков source; step — подписи хода работы
-    async function buildUncensored(uid, key, title, source, step, plCover) {
+    async function buildUncensored(uid, key, title, source, step, plCover, trackCover = plCover) {
         const items = [];
         let skipped = 0;
         for (const x of source) {
@@ -2920,7 +2953,7 @@
             if (url) {
                 const name = (dto.title || '') + (dto.version ? ' (' + dto.version + ')' : '');
                 const artist = (dto.artists || []).map((a) => a && a.name).filter(Boolean).join(', ');
-                const cu = dto.coverUri || dto.ogImage || (dto.albums && dto.albums[0] && dto.albums[0].coverUri) || plCover || '';
+                const cu = dto.coverUri || dto.ogImage || (dto.albums && dto.albums[0] && dto.albums[0].coverUri) || trackCover || '';
                 items.push({ ugc: true, src: x.id, url, title: name || 'Без названия', artist, cover: cu ? coverUrl(cu, '800x800') : '' });
             } else if (isCustomId(x.id)) {
                 skipped++; // свой трек без файла — играть нечем
@@ -2989,7 +3022,7 @@
                 step('расставляю треки по порядку: ' + Math.min(i + 200, want.length) + ' из ' + want.length);
             }
         }
-        // обложка плейлиста — обложка альбома; ставим, если её нет или обложка альбома сменилась
+        // обложка плейлиста — обложка альбома (или исходного плейлиста); ставим, если её нет или она сменилась
         if (plCover) {
             const covers = (() => { try { return JSON.parse(localStorage.getItem(UGC_COVERS_KEY) || '{}') || {}; } catch (_) { return {}; } })();
             if (covers[key] !== plCover) {
@@ -3008,7 +3041,7 @@
         return { total: want.length, ugc: ugcItems.length - failed, uploaded, reused, failed, skipped, stop: stop && stop.message, uuid: pl.playlistUuid, kind: pl.kind };
     }
 
-    // what: { likes: true } или { albumId }
+    // what: { likes: true }, { albumId } или { playlist: { kind, title, cover } } — свой плейлист
     function openUncensoredDialog(what) {
         ensureDialogCss();
         const existing = document.querySelector('.fkc-overlay');
@@ -3017,20 +3050,22 @@
         const dlg = el('div', 'fkc-dialog fkc-narrow');
         overlay.appendChild(dlg);
         const head = el('div', 'fkc-head');
-        head.appendChild(el('h2', 'fkc-h', what.albumId ? 'Альбом без цензуры' : 'Мне нравится без цензуры'));
+        head.appendChild(el('h2', 'fkc-h', what.albumId ? 'Альбом без цензуры' : what.playlist ? 'Плейлист без цензуры' : 'Мне нравится без цензуры'));
         const close = el('button', 'fkc-x');
         close.setAttribute('aria-label', 'Закрыть');
         close.appendChild(spriteIcon('close_xs'));
         head.appendChild(close);
         dlg.appendChild(head);
         // название плейлиста: у альбома — его название (подменённое, как на странице)
-        const plName = el('b', null, what.albumId ? '…' : UGC_PL_TITLE);
+        const plName = el('b', null, what.albumId ? '…' : what.playlist ? what.playlist.title + ' (*)' : UGC_PL_TITLE);
         const intro = el('div', 'fkc-text');
         intro.appendChild(document.createTextNode('В вашей Яндекс Музыке появится плейлист «'));
         intro.appendChild(plName);
         intro.appendChild(document.createTextNode(what.albumId
             ? '» — этот альбом без цензуры. Его можно слушать и на телефоне.'
-            : '» — ваши лайки без цензуры. Его можно слушать и на телефоне.'));
+            : what.playlist
+                ? '» — этот плейлист без цензуры. Его можно слушать и на телефоне.'
+                : '» — ваши лайки без цензуры. Его можно слушать и на телефоне.'));
         dlg.appendChild(intro);
         if (what.albumId) {
             apiJSON('albums/' + what.albumId).then((al) => { plName.textContent = ((al && al.title) || 'Альбом') + ' (*)'; })
@@ -3066,6 +3101,12 @@
                     step('читаю альбом…');
                     const al = await albumSource(what.albumId);
                     r = await buildUncensored(uid, 'album:' + what.albumId, al.title + ' (*)', al.tracks, step, al.cover);
+                } else if (what.playlist) {
+                    // название и обложку берём свежие: плейлист могли переименовать
+                    step('читаю плейлист…');
+                    const src = (await loadOwnPlaylists() || {})[what.playlist.uuid] || what.playlist;
+                    const tracks = await playlistSource(uid, src.kind);
+                    r = await buildUncensored(uid, 'playlist:' + src.kind, src.title + ' (*)', tracks, step, src.cover, '');
                 } else {
                     step('читаю «Мне нравится»…');
                     r = await buildUncensored(uid, 'likes', UGC_PL_TITLE, await likesSource(uid), step);
@@ -3096,12 +3137,15 @@
     }
 
     // Кнопка «Собрать без цензуры» (звёздочка, как у заменённых треков) в ряду кнопок шапки
-    // «Мне нравится» и альбома: копия соседней кнопки «…», чтобы выглядела как родная
+    // «Мне нравится», альбома и своего плейлиста: копия соседней кнопки «…», чтобы выглядела как родная
     function uncensoredContext() {
         const q = new URLSearchParams(location.search);
         if (location.pathname === '/album' && isNum(q.get('albumId') || '')) return { albumId: q.get('albumId') };
-        if (location.pathname.startsWith('/playlists') && (q.get('playlistUuid') || '').startsWith('lk.')) return { likes: true };
-        return null;
+        if (!location.pathname.startsWith('/playlists')) return null;
+        const uuid = q.get('playlistUuid') || '';
+        if (uuid.startsWith('lk.')) return { likes: true };
+        const own = ownPlaylistByUuid(uuid);
+        return own ? { playlist: Object.assign({ uuid }, own) } : null;
     }
     function asteriskIcon(cls) {
         const svg = document.createElementNS(SVG_NS, 'svg');
@@ -3148,11 +3192,12 @@
     function injectPlaylistMenus() {
         document.querySelectorAll('[data-test-id="PLAYLIST_CONTEXT_MENU"]').forEach((menu) => {
             if (menu.querySelector('[data-fkc-menuitem]')) return;
-            // только у своего «Мне нравится»
-            if (!location.pathname.startsWith('/playlists') || !(new URLSearchParams(location.search).get('playlistUuid') || '').startsWith('lk.')) return;
+            // только на странице своего «Мне нравится» или своего плейлиста
+            const ctx = uncensoredContext();
+            if (!ctx || ctx.albumId) return;
             const items = [...menu.querySelectorAll('[role="menuitem"], [role="menuitemcheckbox"]')];
             if (!items.length) return;
-            const item = makeMenuItem(items, 'Собрать без цензуры', () => openUncensoredDialog({ likes: true }));
+            const item = makeMenuItem(items, 'Собрать без цензуры', () => openUncensoredDialog(ctx));
             items[items.length - 1].after(item);
         });
     }
