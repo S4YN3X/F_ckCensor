@@ -83,13 +83,23 @@ codesign --verify --deep --strict "$APP"
 ZIP="$OUT/F_ckCensor-mac.zip"
 ditto -c -k --keepParent "$APP" "$ZIP"
 
-STAGE="$OUT/dmg"
-mkdir -p "$STAGE"
-cp -R "$APP" "$STAGE/"
-ln -s /Applications "$STAGE/Applications"
+# 3. Установщик: окно с фоном и расставленными значками собирает dmgbuild — он пишет .DS_Store
+# сам, без Finder и AppleScript, поэтому работает и в CI. Не поставился (нет сети, нет python3) —
+# собираем обычный .dmg без оформления
 DMG="$OUT/F_ckCensor-$VERSION-universal.dmg"
-hdiutil create -volname "F_ckCensor" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
-rm -rf "$STAGE" "$ICONSET" "$OUT/icon.png" "$OUT/bin/F_ckCensor-arm64" "$OUT/bin/F_ckCensor-amd64"
+VENV="$OUT/dmgbuild"
+if python3 -m venv "$VENV" >/dev/null 2>&1 && "$VENV/bin/pip" install --quiet --disable-pip-version-check dmgbuild==1.6.5 >/dev/null 2>&1; then
+	"$VENV/bin/dmgbuild" -s packaging/macos/dmg-settings.py -D app="$APP" -D assets="$ROOT/packaging/macos" "F_ckCensor" "$DMG" >/dev/null
+else
+	echo "dmgbuild не установился — .dmg без оформления"
+	STAGE="$OUT/dmg"
+	mkdir -p "$STAGE"
+	cp -R "$APP" "$STAGE/"
+	ln -s /Applications "$STAGE/Applications"
+	hdiutil create -volname "F_ckCensor" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+	rm -rf "$STAGE"
+fi
+rm -rf "$VENV" "$ICONSET" "$OUT/icon.png" "$OUT/bin/F_ckCensor-arm64" "$OUT/bin/F_ckCensor-amd64"
 
 echo
 echo "готово:"
