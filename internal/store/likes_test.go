@@ -3,7 +3,7 @@ package store
 import "testing"
 
 func TestLikes(t *testing.T) {
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	tempDataDir(t)
 	l := OpenLikes()
 	_, rev0 := l.All()
 	if !l.Apply([]LikeOp{

@@ -9,7 +9,7 @@ import (
 )
 
 func TestThanksFlow(t *testing.T) {
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	tempDataDir(t)
 	t.Setenv("HOME", t.TempDir()) // на Mac настройки — в ~/Library/Application Support
 	a := &App{Version: "v9.9.9", store: store.Open(), listeners: map[int]func(){}}
 
@@ -90,7 +90,7 @@ func TestThanksFlow(t *testing.T) {
 }
 
 func TestThanksEdgeCases(t *testing.T) {
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	tempDataDir(t)
 	t.Setenv("HOME", t.TempDir())
 	a := &App{Version: "v9.9.9", store: store.Open(), listeners: map[int]func(){}}
 
@@ -138,7 +138,7 @@ func TestThanksEdgeCases(t *testing.T) {
 }
 
 func TestThanksOneRowPerTrack(t *testing.T) {
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	tempDataDir(t)
 	t.Setenv("HOME", t.TempDir())
 	a := &App{Version: "v9.9.9", store: store.Open(), listeners: map[int]func(){}}
 	a.store.AddReports([]store.Report{

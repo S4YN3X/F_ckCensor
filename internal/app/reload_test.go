@@ -11,7 +11,7 @@ import (
 )
 
 func TestReloadList(t *testing.T) {
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	tempDataDir(t)
 	a := &App{store: store.Open(), listeners: map[int]func(){}, reachable: true}
 
 	if a.ReloadList() == nil {
@@ -54,7 +54,7 @@ func TestReloadList(t *testing.T) {
 }
 
 func TestLikesSyncEmpty(t *testing.T) {
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	tempDataDir(t)
 	a := &App{store: store.Open(), likes: store.OpenLikes(), listeners: map[int]func(){}, reachable: true}
 	res := a.YMSync(ipc.SyncRequest{LikeOps: []store.LikeOp{{Op: "add", UID: "1", ID: "600000001000002"}}})
 	if len(res.Likes["1"]) != 1 {

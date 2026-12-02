@@ -7,7 +7,7 @@ import (
 )
 
 func TestMigrateLegacy(t *testing.T) {
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	tempDataDir(t)
 	old := LegacyDir()
 	_ = os.MkdirAll(filepath.Join(old, "webview"), 0755)
 	_ = os.WriteFile(filepath.Join(old, "state.json"), []byte(`{"settings":{"theme":"dark"}}`), 0644)
