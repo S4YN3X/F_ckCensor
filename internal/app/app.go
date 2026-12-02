@@ -387,6 +387,8 @@ func (a *App) SetSetting(key string, value any) error {
 		a.store.UpdateSettings(func(s *store.Settings) { s.Animations = b })
 	case "metrics":
 		a.store.UpdateSettings(func(s *store.Settings) { s.Metrics = b })
+	case "showMenuBar":
+		a.store.UpdateSettings(func(s *store.Settings) { s.ShowMenuBar = b })
 	case "theme":
 		v, _ := value.(string)
 		if v != "system" && v != "light" && v != "dark" {
