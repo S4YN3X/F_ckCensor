@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>F_ckCensor Web</title>
+  <link rel="stylesheet" href="fonts/fonts.css">
+  <link rel="stylesheet" href="ui.css">
+  <script type="module" src="ui.mjs"></script>
+</head>
+<body class="popup">
+  <div class="titlebar">
+    <span class="tb-logo" aria-hidden="true">fk</span>
+    <h1>f_ckcensor web</h1><span class="version" id="version"></span>
+  </div>
+  <main>
+    <div class="card">
+      <label class="opt">
+        <span class="txt"><b>Подмены</b><small id="state">Проверяем состояние</small></span>
+        <input id="enabled" type="checkbox" role="switch" aria-label="Подмены" disabled>
+      </label>
+    </div>
+    <div class="status">
+      <span class="txt"><span id="database" aria-live="polite">Проверяем</span><span id="updated">…</span></span>
+      <span class="dot" aria-hidden="true"></span>
+      <button id="refresh" class="btn dark" type="button">Обновить базу</button>
+    </div>
+    <dl class="stats">
+      <div class="stat"><dt>треков в базе</dt><dd id="count">…</dd></div>
+      <div class="stat"><dt>замен за сессию</dt><dd id="replacements">…</dd></div>
+    </dl>
+    <p class="feedback" id="feedback" role="status" hidden></p>
+    <div class="btns">
+      <button id="options" class="btn" type="button">Настройки</button>
+      <a class="btn" href="https://github.com/S4YN3X/F_ckCensor" target="_blank" rel="noopener noreferrer">Оригинал на GitHub</a>
+    </div>
+  </main>
+</body>
+</html>

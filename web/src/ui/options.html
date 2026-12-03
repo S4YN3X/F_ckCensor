@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Настройки F_ckCensor Web</title>
+  <link rel="stylesheet" href="fonts/fonts.css">
+  <link rel="stylesheet" href="ui.css">
+  <script type="module" src="ui.mjs"></script>
+</head>
+<body class="options">
+  <div class="titlebar">
+    <span class="tb-logo" aria-hidden="true">fk</span>
+    <h1>f_ckcensor web</h1><span class="version" id="version"></span>
+  </div>
+  <main>
+    <section class="group">
+      <span class="label">работа</span>
+      <div class="card">
+      <label class="opt">
+        <span class="txt"><b>Подмены</b><small id="state">Проверяем состояние</small></span>
+        <input id="enabled" type="checkbox" role="switch" aria-label="Подмены" disabled>
+      </label>
+      <label class="opt">
+        <span class="txt"><b>Синхронизация MP3</b><small>Играть версию из базы вместо штатной, когда трек запущен в плеере Яндекса</small></span>
+        <input id="followAudio" type="checkbox" role="switch" aria-label="Синхронизация MP3" disabled>
+      </label>
+        <label class="opt"><span class="txt"><b>Таймаут скачивания трека</b><small>Сколько ждать файл из базы при медленном соединении</small></span>
+          <select id="downloadTimeout" aria-label="Таймаут скачивания трека" disabled><option value="10">10 с</option><option value="20">20 с</option><option value="30">30 с</option><option value="60">60 с</option><option value="120">120 с</option></select>
+        </label>
+      </div>
+      <p class="hint">Чтобы вернуть исходные данные уже открытой страницы, обновите вкладку после отключения подмен.</p>
+    </section>
+    <section class="group">
+      <span class="label">интерфейс</span>
+      <div class="card">
+        <label class="opt"><span class="txt"><b>Тема</b></span>
+          <select id="theme" disabled><option value="system">Как в системе</option><option value="light">Светлая</option><option value="dark">Тёмная</option></select>
+        </label>
+        <label class="opt"><span class="txt"><b>Масштаб</b></span>
+          <select id="uiScale" disabled><option value="100">100%</option><option value="125">125%</option><option value="150">150%</option><option value="175">175%</option><option value="200">200%</option></select>
+        </label>
+      <label class="opt">
+        <span class="txt"><b>Анимации</b><small>Движение в окнах расширения</small></span>
+        <input id="animations" type="checkbox" role="switch" aria-label="Анимации" disabled>
+      </label>
+      </div>
+    </section>
+    <p class="feedback" id="feedback" role="status" hidden></p>
+  </main>
+</body>
+</html>

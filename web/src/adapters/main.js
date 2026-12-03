@@ -1,0 +1,855 @@
+(() => {
+    'use strict';
+    if (location.origin !== 'https://music.yandex.ru') return;
+
+    const apiOrigins = new Set(['https://api.music.yandex.ru', 'https://api.music.yandex.net']);
+    const source = 'fkc-extension';
+    const nativeFetch = window.fetch;
+    const nativeJson = Response.prototype.json;
+    let enabled = false;
+    let followEnabled = false;
+    let downloadTimeout = 30000;
+    let revision;
+    let database;
+    let initialReady;
+    const ready = new Promise((resolve) => { initialReady = resolve; });
+    const recent = new Map();
+    const authenticatedFileResponses = new WeakSet();
+    const protectedTracks = new Set();
+    const failed = new Set();
+    const bridge = new Map();
+    const pendingAudio = new Map();
+    const objectUrls = new Map();
+    let stream = 0;
+    let audioBytes = 0;
+
+    function requestAsset(kind, id, timeout) {
+        const key = ++stream;
+        return new Promise((resolve) => {
+            const timer = setTimeout(() => {
+                bridge.delete(key);
+                resolve(null);
+            }, timeout);
+            bridge.set(key, (bytes) => {
+                clearTimeout(timer);
+                resolve(bytes);
+            });
+            window.postMessage({ source: 'fkc-page', type: 'asset', kind, id, stream: key, timeout }, location.origin);
+        });
+    }
+
+    function evictAudio() {
+        const [key, entry] = objectUrls.entries().next().value;
+        URL.revokeObjectURL(entry.url);
+        audioBytes -= entry.size;
+        objectUrls.delete(key);
+        recent.delete(entry.url);
+    }
+
+    function playbackUrl(id, original, currentRevision, timeout = downloadTimeout) {
+        if (objectUrls.has(original)) {
+            const entry = objectUrls.get(original);
+            objectUrls.delete(original);
+            objectUrls.set(original, entry);
+            return entry.url;
+        }
+        if (!pendingAudio.has(original)) {
+            if (pendingAudio.size >= 3) return null;
+            const pending = requestAsset('audio', id, timeout).then((bytes) => {
+                if (!readyToPatch() || currentRevision !== revision || !bytes?.byteLength) return null;
+                const view = new Uint8Array(bytes);
+                // MP3 upstream. Reject text/error pages that happen to arrive with status 200.
+                const mp3 = view[0] === 0xff && (view[1] & 0xe0) === 0xe0
+                    || view[0] === 0x49 && view[1] === 0x44 && view[2] === 0x33;
+                if (!mp3) return null;
+                const url = URL.createObjectURL(new Blob([bytes], { type: 'audio/mpeg' }));
+                while (objectUrls.size && (audioBytes + bytes.byteLength > 24 * 1024 * 1024 || objectUrls.size >= 6)) evictAudio();
+                objectUrls.set(original, { url, size: bytes.byteLength });
+                audioBytes += bytes.byteLength;
+                return url;
+            }).finally(() => pendingAudio.delete(original));
+            pendingAudio.set(original, pending);
+        }
+        return pendingAudio.get(original);
+    }
+
+    // Окружение для фрагментов оригинального renderer: вместо глобальных переменных главного окна.
+    const fkc = {
+        __fkcGhost: new Set(),
+        __fkcCovers: {},
+        __fkcApiHeaders: null,
+        __fkCensorEnabled: true,
+        get __fkCensorMeta() { return database?.meta; },
+        get __fkCensorReplacements() { return database?.replacements; },
+    };
+    const API_PREFIX = 'https://api.music.yandex.ru/';
+    const localTracks = {};
+    const getMeta = () => database?.meta ?? EMPTY_META;
+    const albumMeta = (id) => getMeta().albums[id];
+    const getReplacementUrl = (id) => asset(database?.replacements[id]?.url, 'audio');
+    const codecFor = () => 'mp3';
+    // Свои запросы идут той же cookie-сессией и с теми же служебными заголовками, что у клиента.
+    // Ответ разбирается через перехваченный Response.json, поэтому проходит ту же подмену.
+    function apiFetch(path, init) {
+        const headers = { 'x-yandex-music-client': 'YandexMusicWebNext/1.0.0', ...fkc.__fkcApiHeaders, ...init?.headers };
+        return nativeFetch.call(window, API_PREFIX + path, { ...init, headers, credentials: 'include' });
+    }
+
+    /* UPSTREAM RENDERER */
+
+    /* FOLLOW PLAYER */
+
+    const notify = (type) => window.postMessage({ source: 'fkc-page', type }, location.origin);
+
+    async function processApi(url, data) {
+        const [root, id, sub, tail] = url.pathname.split('/').filter(Boolean);
+        if (root === 'albums') {
+            const body = resultOf(data);
+            // альбомы-заглушки «not-found» оживляем до остального: у них нет даже названия
+            if (isNum(id) && body && typeof body === 'object' && !Array.isArray(body) && body.error && body.id == null) body.id = Number(id);
+            for (const a of Array.isArray(body) ? body : [body]) {
+                if (a && typeof a === 'object' && a.id != null && a.error && albumMeta(idOf(a))) applyAlbum(a);
+            }
+            if (isNum(id) && sub === 'with-tracks') {
+                const hint = url.searchParams.get('richTracks');
+                await applyAlbumVolumes(id, body, hint === 'true' ? true : hint === 'false' ? false : null);
+            }
+            if (isNum(id)) {
+                walk(data, 0);
+                await fillArtistCovers(body);
+                return;
+            }
+        } else if (root === 'search') {
+            await mergeSearch(url.href, data);
+        } else if (root === 'artists' && isNum(id)) {
+            if (sub === 'tracks') await insertArtistTracks(id, data);
+            else if (sub === 'track-ids') insertArtistTrackIds(id, data);
+            else if (sub === 'direct-albums' || sub === 'safe-direct-albums') await insertArtistAlbums(id, data, url.href);
+            else if (sub === 'blocks' && tail === 'artist-albums') await artistAlbumBlock(id, data);
+            else if (sub === 'skeletons') { ensureTracksBlock(id, data); ensureAlbumsBlock(id, data); }
+        }
+        walk(data, 0);
+    }
+
+    const isGhost = (id) => isNum(id) && Boolean(getReplacementUrl(id)) && (isCustomId(id) || fkc.__fkcGhost.has(id));
+
+    function apiUrl(value) {
+        try {
+            const url = new URL(value, location.href);
+            if (apiOrigins.has(url.origin)) return url;
+        } catch {}
+        return null;
+    }
+
+    function asset(value, type) {
+        try {
+            const url = new URL(value.includes('://') ? value : 'https://' + value);
+            const path = type === 'lyrics'
+                ? /^\/fcensor-data\/FkCensorData\/(?:refs\/heads\/main|main|[0-9a-f]{40})\/lyrics\/[^/]+$/
+                : /^\/fcensor-data\/FkCensorData(?:_\d+)?\/(?:refs\/heads\/main|main|[0-9a-f]{40})\/tracks\/[^/]+$/;
+            if (url.origin === 'https://raw.githubusercontent.com' && !url.username && !url.password && path.test(url.pathname)) {
+                return url.href;
+            }
+        } catch {}
+        return null;
+    }
+
+    function readyToPatch() {
+        return enabled && database;
+    }
+
+    window.addEventListener('message', (event) => {
+        if (event.source !== window || event.origin !== location.origin || event.data?.source !== source) return;
+        const state = event.data;
+        if (state.type === 'asset' && bridge.has(state.stream)) {
+            const accept = bridge.get(state.stream);
+            bridge.delete(state.stream);
+            accept(state.bytes instanceof ArrayBuffer ? state.bytes : null);
+            return;
+        }
+        if (state.type !== 'state' || typeof state.enabled !== 'boolean') return;
+        if (state.revision !== null && !/^[a-f0-9]{64}$/.test(state.revision)) return;
+        if (state.data && (!state.data.replacements || !state.data.meta?.tracks)) return;
+        enabled = state.enabled;
+        followEnabled = state.followAudio === true;
+        if (Number.isFinite(state.downloadTimeout)) downloadTimeout = state.downloadTimeout * 1000;
+        if (!enabled || !followEnabled || state.revision !== revision) follower.stop();
+        if (!enabled || state.revision !== revision) closeSeparatePlayer();
+        if (state.revision !== revision) {
+            revision = state.revision;
+            database = state.data ?? null;
+            while (objectUrls.size) evictAudio();
+            recent.clear();
+            failed.clear();
+            lyrics.clear();
+            for (const url of lyricUrls.values()) URL.revokeObjectURL(url);
+            lyricUrls.clear();
+            lastReplacement = undefined;
+            protectedTracks.clear();
+            fkc.__fkcGhost.clear();
+            searchIndex = searchIndexFor = null;
+        }
+        initialReady();
+        schedulePresentation();
+    });
+    notify('ready');
+
+    const filePath = /^\/(?:get-file-info|resources\/v2\/file-info)(\/batch)?$/;
+    async function replaceFileInfo(info, requestedIds, authenticated) {
+        const id = String(info?.trackId);
+        if (!isNum(id) || !requestedIds.has(id)) return info;
+        if (info.error || info.preview || info.isPreview || info.quality === 'preview'
+            || !Array.isArray(info.urls) || !info.urls.some((url) => typeof url === 'string' && url.startsWith('https://'))) return info;
+        const original = asset(database.replacements[id]?.url, 'audio');
+        if (original && (info.key || info.transport === 'encraw')) {
+            if (protectedTracks.size >= 100) protectedTracks.delete(protectedTracks.values().next().value);
+            protectedTracks.add(id);
+            schedulePresentation();
+            return info;
+        }
+        // Гостевой ответ только отмечается, подмена потока требует штатного авторизованного запроса.
+        if (!authenticated || info.transport !== 'raw') return info;
+        if (!original || failed.has(original)) return info;
+        if (protectedTracks.delete(id)) schedulePresentation();
+        const currentRevision = revision;
+        const url = await playbackUrl(id, original, currentRevision);
+        if (!url || !readyToPatch() || currentRevision !== revision) return info;
+        const record = recent.get(url);
+        recent.delete(url);
+        recent.set(url, { id: record && record.id !== id ? null : id, original });
+        if (recent.size > 100) recent.delete(recent.keys().next().value);
+        return makeDownloadInfo(info, id, url);
+    }
+
+    async function audioResult(data, url, batch, authenticated) {
+        const ids = new Set(url.searchParams.get(batch ? 'trackIds' : 'trackId')?.split(',') ?? []);
+        if (!ids.size || !data || data.error || url.searchParams.get('fromPromoLanding') === 'true' || url.searchParams.get('quality') === 'preview') return data;
+        // get-file-info использует downloadInfo(s), resources/v2/file-info возвращает DTO напрямую.
+        const body = resultOf(data);
+        for (const key of batch ? ['downloadInfos', 'fileInfos'] : ['downloadInfo', 'fileInfo']) {
+            if (body && Object.hasOwn(body, key)) {
+                const current = body[key];
+                body[key] = batch && Array.isArray(current) ? await Promise.all(current.map((info) => replaceFileInfo(info, ids, authenticated)))
+                    : await replaceFileInfo(current, ids, authenticated);
+                return data;
+            }
+        }
+        const updated = batch && Array.isArray(body) ? await Promise.all(body.map((info) => replaceFileInfo(info, ids, authenticated)))
+            : await replaceFileInfo(body, ids, authenticated);
+        if (body === data) return updated;
+        data.result = updated;
+        return data;
+    }
+
+    const catalogRoots = new Set(['albums', 'tracks', 'artists', 'search', 'playlist', 'users', 'landing-blocks', 'collection', 'rotor', 'wheel', 'queues']);
+    Response.prototype.json = async function (...args) {
+        const data = await nativeJson.apply(this, args);
+        const url = this.ok && apiUrl(this.url);
+        if (!url) return data;
+        const file = filePath.exec(url.pathname);
+        const [, root, id, sub] = url.pathname.split('/');
+        // Служебные и пользовательские данные вне каталога проходят штатно.
+        const catalog = catalogRoots.has(root) && !['lyrics', 'download-info'].includes(sub)
+            && (root !== 'users' || sub === 'playlists');
+        if (!file && !catalog) return data;
+        if (revision === undefined) await Promise.race([ready, new Promise((resolve) => setTimeout(resolve, 200))]);
+        if (!readyToPatch() || data?.error) return data;
+        if (file) {
+            try {
+                return await audioResult(data, url, Boolean(file[1]), authenticatedFileResponses.has(this));
+            } catch { return data; }
+        }
+        const updated = structuredClone(data);
+        try {
+            // Медленное восстановление не задерживает страницу: через 8 с возвращается ответ сайта.
+            const done = await Promise.race([processApi(url, updated).then(() => true),
+                new Promise((resolve) => setTimeout(resolve, 8000, false))]);
+            if (done) { schedulePresentation(); return updated; }
+        } catch {
+            // Схема ответа сайта может измениться.
+        }
+        return data;
+    };
+
+    const nativeClone = Response.prototype.clone;
+    Response.prototype.clone = function (...args) {
+        const response = nativeClone.apply(this, args);
+        if (authenticatedFileResponses.has(this)) authenticatedFileResponses.add(response);
+        return response;
+    };
+
+    const lyrics = new Map();
+    const lyricUrls = new Map();
+    const clientHeaders = ['x-yandex-music-client', 'x-yandex-music-multi-auth-user-id', 'accept-language'];
+    window.fetch = async function (input, init) {
+        // Запоминаем только служебные заголовки клиента: они нужны для запроса удалённых объектов.
+        try {
+            if (apiUrl(input instanceof Request ? input.url : input)) {
+                const sent = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+                const kept = clientHeaders.filter((name) => sent.has(name)).map((name) => [name, sent.get(name)]);
+                if (kept.length) fkc.__fkcApiHeaders = { ...fkc.__fkcApiHeaders, ...Object.fromEntries(kept) };
+            }
+        } catch {}
+        const response = await nativeFetch.call(this, input, init);
+        const url = apiUrl(response.url || (input instanceof Request ? input.url : input));
+        const lyricsRoute = url && /^\/tracks\/(\d+)\/lyrics$/.exec(url.pathname);
+        // У артиста, всё удалившего, Яндекс отвечает на блок альбомов 404: отдаём пустой список, его дополнит база.
+        const albumsRoute = response.status === 404 && url && /^\/artists\/(\d+)\/(blocks\/artist-albums|direct-albums|safe-direct-albums)$/.exec(url.pathname);
+        if (albumsRoute && readyToPatch() && insertionsFor(albumsRoute[1], 'albums').length) {
+            const sent = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+            const empty = albumsRoute[2].startsWith('blocks') ? { items: [] } : { albums: [], pager: { page: 0, perPage: 100, total: 0 } };
+            const body = sent.has('x-yandex-music-without-invocation-info') ? empty : { invocationInfo: {}, result: empty };
+            const substitute = new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+            Object.defineProperty(substitute, 'url', { value: url.href });
+            const nativeCopy = substitute.clone.bind(substitute);
+            substitute.clone = () => Object.defineProperty(nativeCopy(), 'url', { value: url.href });
+            return substitute;
+        }
+        if (!response.ok && !(lyricsRoute && readyToPatch() && lyricsOf(lyricsRoute[1]))) return response;
+        if (url && filePath.test(url.pathname)) {
+            // Проверяем только наличие заголовка в штатном запросе. Значение токена не читается.
+            try {
+                const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+                // Веб-клиент авторизуется cookie и передаёт номер пользователя мультиавторизации, а не Authorization.
+                if (headers.has('authorization') || headers.has('x-yandex-music-multi-auth-user-id')) authenticatedFileResponses.add(response);
+            } catch {}
+            return response;
+        }
+        if (!readyToPatch()) return response;
+        const match = lyricsRoute;
+        if (!match) return response;
+        const contextRevision = revision;
+        const entry = lyricsOf(match[1]);
+        const originalUrl = entry && asset(entry.url, 'lyrics');
+        if (!originalUrl) return response;
+        try {
+            let original = response.ok ? await nativeJson.call(response.clone()) : null;
+            if (!original || original.error || !resultOf(original)?.downloadUrl) {
+                const sent = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+                const empty = { externalLyricId: '', writers: [], major: { id: 0, name: 'F_ckCensor', prettyName: 'F_ckCensor' } };
+                original = sent.has('x-yandex-music-without-invocation-info') ? empty : { invocationInfo: {}, result: empty };
+            }
+            if (!lyrics.has(originalUrl)) {
+                const pending = requestAsset('lyrics', match[1], 2300).then((bytes) => {
+                    if (!bytes || bytes.byteLength > 131072) throw new Error('Lyrics unavailable');
+                    return new TextDecoder().decode(bytes);
+                });
+                pending.catch(() => lyrics.delete(originalUrl));
+                if (lyrics.size >= 32) lyrics.delete(lyrics.keys().next().value);
+                lyrics.set(originalUrl, pending);
+            }
+            const text = await lyrics.get(originalUrl);
+            if (!enabled || revision !== contextRevision || text.length > 131072) return response;
+            const synchronized = url.searchParams.get('format') === 'LRC';
+            const key = originalUrl + '|' + synchronized;
+            if (!lyricUrls.has(key)) {
+                if (lyricUrls.size >= 32) {
+                    const oldest = lyricUrls.keys().next().value;
+                    URL.revokeObjectURL(lyricUrls.get(oldest));
+                    lyricUrls.delete(oldest);
+                }
+                const body = synchronized || !entry.sync ? text : lrcToText(text);
+                lyricUrls.set(key, URL.createObjectURL(new Blob([body], { type: 'text/plain;charset=utf-8' })));
+            }
+            const dto = resultOf(original);
+            dto.downloadUrl = lyricUrls.get(key);
+            dto.lyricId = 0;
+            const headers = new Headers(response.headers);
+            headers.delete('content-length');
+            headers.delete('content-encoding');
+            headers.set('content-type', 'application/json');
+            return new Response(JSON.stringify(original), { status: 200, headers });
+        } catch {
+            return response;
+        }
+    };
+
+    const lastSources = new WeakMap();
+    const observed = new WeakSet();
+    let lastReplacement;
+
+    function findMedia(sourceUrl) {
+        for (const [url, record] of recent) if (sameAudio(sourceUrl, url)) return { url, record };
+        return null;
+    }
+
+    const nativePlay = HTMLMediaElement.prototype.play;
+    const mutedProperty = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'muted');
+    const nativeMuted = (media) => mutedProperty.get.call(media);
+    // В v4.1787 ссылка панели плеера не имеет data-test-id: берём первую ссылку на трек внутри панели.
+    const barLink = () => document.querySelector(['[data-test-id="VIBE_PLAYERBAR"]', '[class*="CommonLayout_playerBar__"]',
+        '[class*="PlayerBarDesktop"]', '[class*="PlayerBarMobile"]'].map((bar) => bar + ':not([data-fkc-bar]) a[href*="/track/"]').join(', '));
+    const follower = createPlaybackFollower({
+        nativePlay,
+        // Во время перехода между страницами панель может ненадолго пропасть: это не смена трека.
+        barTrack: () => { const link = barLink(); return link && routeIds(link.href).track; },
+        track: (media) => {
+            if (!followEnabled || !readyToPatch() || findMedia(media.currentSrc)) return null;
+            const link = barLink();
+            const id = link && routeIds(link.href).track;
+            const url = isNum(id) && asset(database.replacements[id]?.url, 'audio');
+            if (!url || failed.has(url)) return null;
+            // Доступ проверяет сам сайт: штатный элемент уже играет полный поток. Превью отсекается сверкой длительности.
+            const title = normText(navigator.mediaSession?.metadata?.title);
+            const linkText = normText(Array.from(link.childNodes).filter((node) => !node.matches?.('[data-fkc-web-badge]'))
+                .map((node) => node.textContent).join(' '));
+            const names = [linkText, normText(getMeta().tracks[id]?.title)].filter(Boolean);
+            if (title && !names.some((name) => name === title || name.includes(title) || title.includes(name))) return null;
+            return { id, url };
+        },
+        load: ({ id, url }) => playbackUrl(id, url, revision),
+        onPlaying: () => notify('replacement'),
+        // Превью для гостей и без подписки длится 30 с: его плеер расширения не подменяет.
+        onMismatch: (id, media) => {
+            if (media.duration < 45 || media.paused) return;
+            // Название, исполнители и обложка трека Яндекса: в базе для таких треков хранится только звук.
+            const bar = document.querySelector('[class*="CommonLayout_playerBar"]:not([data-fkc-bar])');
+            const text = (selector) => bar?.querySelector(selector)?.textContent.trim() || '';
+            const image = bar?.querySelector('img[class*="_cover"]');
+            const info = {
+                title: text('[class*="Meta_title__"]') || getMeta().tracks[id]?.title || '',
+                artists: text('[class*="Meta_artists"]'),
+                artistLinks: Array.from(bar?.querySelectorAll('[class*="Meta_artists"] a[href]') ?? [],
+                    (anchor) => ({ name: anchor.textContent.trim(), href: anchor.getAttribute('href') })),
+                cover: image?.currentSrc || image?.getAttribute('src') || '',
+                href: barLink()?.getAttribute('href') ?? undefined,
+            };
+            void playSeparate(id, info.title || trackName(id), [id], { handBack: true, info });
+        },
+    });
+    let siteMedia;
+    HTMLMediaElement.prototype.play = function (...args) {
+        if (this === separatePlayer?.audio || follower.owns(this)) return nativePlay.apply(this, args);
+        if (!observed.has(this) && this instanceof HTMLMediaElement) {
+            observed.add(this);
+            follower.observe(this);
+            this.addEventListener('ended', () => lastSources.delete(this));
+            this.addEventListener('playing', () => {
+                // Служебные щелчки (data:), реклама без звука и видеоролики треком не считаются.
+                if (this.tagName === 'AUDIO' && !this.muted && !/^data:/.test(this.currentSrc || this.src)
+                    && !(this.duration <= 1)) {
+                    siteMedia = new WeakRef(this);
+                    // Пользователь запустил трек Яндекса: возвращаем штатную панель.
+                    closeSeparatePlayer();
+                }
+                if (followEnabled) void follower.follow(this);
+                if (!readyToPatch()) return;
+                const src = this.currentSrc || this.src;
+                if (!src || lastSources.get(this) === src) return;
+                lastSources.set(this, src);
+                const hit = findMedia(src);
+                lastReplacement = hit?.record.id;
+                if (lastReplacement) notify('replacement');
+            });
+            this.addEventListener('error', () => {
+                const hit = findMedia(this.currentSrc || this.src || '');
+                if (hit) {
+                    if (failed.size >= 100) failed.delete(failed.values().next().value);
+                    failed.add(hit.record.original);
+                }
+            });
+        }
+        return nativePlay.apply(this, args);
+    };
+
+    /* GHOST PLAYER */
+
+    /* ALBUM PAGE */
+
+    function playAction(id, name, compact = false) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.setAttribute('data-fkc-play', id);
+        button.textContent = compact ? name : 'Слушать версию из базы';
+        button.addEventListener('click', (event) => {
+            if (event.isTrusted) void playSeparate(id, name);
+        });
+        return button;
+    }
+
+    let trackAction;
+    function presentTrackAction(id, anchor, name) {
+        const available = anchor && readyToPatch() && asset(database.replacements[id]?.url, 'audio');
+        const floating = anchor?.tagName !== 'H1';
+        const mounted = floating ? trackAction?.parentElement === document.body : trackAction?.isConnected && trackAction.parentElement === anchor?.parentElement;
+        if (available && mounted && trackAction.dataset.fkcPlay === id) return;
+        trackAction?.remove();
+        trackAction = undefined;
+        if (!available) return;
+        trackAction = playAction(id, name);
+        if (floating) {
+            trackAction.setAttribute('data-fkc-floating', '');
+            document.body.append(trackAction);
+        } else {
+            anchor.after(trackAction);
+        }
+    }
+
+    // SSR / React Server Components не используют Response.json в браузере.
+    // Обновляем только существующий текст, привязанный к штатной ссылке или открытому маршруту.
+    const originals = new WeakMap();
+    let presentationTimer;
+    let observer;
+    function title(node, name) {
+        if (!node || node.nodeType !== Node.TEXT_NODE) return;
+        const keep = originals.get(node);
+        const before = keep && keep.after === node.data ? keep.before : node.data;
+        const after = name || before;
+        if (name) originals.set(node, { before, after });
+        else originals.delete(node);
+        if (after !== node.data) node.data = after;
+    }
+
+    function routeIds(href) {
+        const url = new URL(href, location.href);
+        if (url.origin !== location.origin) return {};
+        const [, root, id] = url.pathname.split('/');
+        return {
+            track: url.searchParams.get('trackId') ?? /\/track\/(\d+)(?:\/|$)/.exec(url.pathname)?.[1],
+            album: url.searchParams.get('albumId') ?? (root === 'album' && isNum(id) ? id : undefined),
+            artist: url.searchParams.get('artistId') ?? (root === 'artist' && isNum(id) ? id : undefined),
+        };
+    }
+
+    function badge(parent, show, trackId) {
+        if (!parent) return;
+        const current = parent.querySelector(':scope > [data-fkc-web-badge]');
+        if (!show) { current?.remove(); return; }
+        const label = 'Есть запись в базе F_ckCensor';
+        const icon = current ?? document.createElementNS(SVG_NS, 'svg');
+        if (!current) {
+            icon.setAttribute('data-fkc-web-badge', '');
+            icon.setAttribute('role', 'img');
+            icon.append(document.createElementNS(SVG_NS, 'title'));
+            icon.setAttribute('width', '14');
+            icon.setAttribute('height', '14');
+            icon.setAttribute('viewBox', '0 0 16 16');
+            icon.style.cssText = 'margin-inline-start:5px;flex:none;vertical-align:middle';
+            const path = document.createElementNS(SVG_NS, 'path');
+            path.setAttribute('d', 'M8 1v14M2 4.5l12 7M14 4.5l-12 7');
+            path.setAttribute('stroke', 'currentColor');
+            path.setAttribute('stroke-width', '1.6');
+            icon.append(path);
+            parent.append(icon);
+        }
+        if (icon.getAttribute('aria-label') !== label) {
+            icon.setAttribute('aria-label', label);
+            icon.firstElementChild.textContent = label;
+        }
+    }
+
+    // CSP сайта не пропускает картинки GitHub: обложки из базы загружаются тем же мостом и подставляются как blob.
+    const coverBlobs = new Map();
+    function coverKey(url) {
+        const match = /raw\.githubusercontent\.com\/fcensor-data\/FkCensorData\/[^\s"')]*\/covers\/(\d+)\.(?:png|jpe?g)/i.exec(url);
+        return match?.[1];
+    }
+    async function loadCover(id) {
+        const owner = Object.entries(getMeta().albums).find(([, album]) => coverKey(album.coverUri ?? '') === id)?.[0];
+        const bytes = owner && await requestAsset('cover', owner, 4000);
+        if (!bytes || bytes.byteLength > 2 * 1024 * 1024) { coverBlobs.delete(id); return null; }
+        const view = new Uint8Array(bytes);
+        const mime = view[0] === 255 && view[1] === 216 ? 'image/jpeg' : view[0] === 137 && view[1] === 80 ? 'image/png' : null;
+        return mime && URL.createObjectURL(new Blob([bytes], { type: mime }));
+    }
+    function presentCovers() {
+        for (const image of document.querySelectorAll('img[src*="raw.githubusercontent.com/fcensor-data/"]')) {
+            const id = coverKey(image.getAttribute('src'));
+            if (!id) continue;
+            if (!coverBlobs.has(id)) coverBlobs.set(id, loadCover(id));
+            void coverBlobs.get(id).then((url) => {
+                if (!url || coverKey(image.getAttribute('src') ?? '') !== id) return;
+                image.removeAttribute('srcset');
+                image.src = url;
+            });
+        }
+    }
+
+    const githubCover = (uri) => coverKey(uri ?? '');
+    function blobCover(uri) {
+        const id = githubCover(uri);
+        if (!id) return null;
+        if (!coverBlobs.has(id)) coverBlobs.set(id, loadCover(id));
+        return coverBlobs.get(id);
+    }
+    // Клиент не может загрузить обложку из базы и рисует заглушку с нотой: кладём картинку поверх неё.
+    function coverFor(container) {
+        for (const link of container.querySelectorAll('a[href*="/album/"], a[href*="/track/"]')) {
+            const { track, album } = routeIds(link.href);
+            const uri = getMeta().tracks[track]?.coverUri ?? albumMeta(track && getMeta().trackAlbums[track])?.coverUri ?? albumMeta(album)?.coverUri;
+            if (githubCover(uri)) return uri;
+        }
+        return null;
+    }
+    function presentCardCovers() {
+        for (const use of document.querySelectorAll('use')) {
+            if (!/#note/.test(use.getAttribute('href') ?? use.getAttribute('xlink:href') ?? '')) continue;
+            const box = use.closest('svg')?.parentElement;
+            if (!box || box.querySelector(':scope > [data-fkc-cover]') || box.closest('[data-fkc-bar]')) continue;
+            let uri = null;
+            for (let node = box.parentElement, depth = 0; node && depth < 7 && !uri; node = node.parentElement, depth++) {
+                // Общий контейнер списка содержит много треков: дальше строки или карточки не поднимаемся.
+                if (node.querySelectorAll('a[href*="/track/"]').length > 1) break;
+                uri = coverFor(node);
+            }
+            const url = uri && blobCover(uri);
+            if (!url) continue;
+            const image = document.createElement('img');
+            image.alt = '';
+            image.setAttribute('data-fkc-cover', '');
+            box.setAttribute('data-fkc-cover-box', '');
+            box.append(image);
+            void url.then((value) => { if (value) image.src = value; else image.remove(); });
+        }
+    }
+
+    // Отмечаем строку трека, который играет в плеере расширения.
+    function markPlaying() {
+        const id = separatePlayer?.id;
+        const rows = new Set(document.querySelectorAll('[data-fkc-album-page] [class*="CommonTrack_root"][data-fkc-play]'));
+        for (const link of document.querySelectorAll('[class*="CommonTrack_root"] a[href*="/track/"]')) {
+            rows.add(link.closest('[class*="CommonTrack_root"]'));
+        }
+        for (const row of document.querySelectorAll('[data-fkc-current]')) rows.add(row);
+        for (const row of rows) {
+            const track = row.getAttribute('data-fkc-play') ?? routeIds(row.querySelector('a[href*="/track/"]')?.href ?? location.origin).track;
+            const state = id && track === id ? (separatePlayer.audio.paused ? 'paused' : 'playing') : null;
+            if (!state) row.removeAttribute('data-fkc-current');
+            else if (row.getAttribute('data-fkc-current') !== state) row.setAttribute('data-fkc-current', state);
+        }
+    }
+
+    // У Яндекса текста нет и кнопка выключена, а в базе он есть. Штатной кнопкой управляет React, поэтому
+    // она только скрывается, а на её месте стоит активная копия, открывающая текст из базы.
+    let lyricsProxy;
+    function presentSiteLyrics() {
+        const bar = document.querySelector('[class*="CommonLayout_playerBar"]:not([data-fkc-bar])');
+        const native = bar && Array.from(bar.querySelectorAll('button:not([data-fkc-lyrics-for])'))
+            .find((item) => item.querySelector('use[*|href*="syncLyrics"], use[*|href*="textLyrics"]') || /текст/i.test(item.getAttribute('aria-label') ?? ''));
+        const link = barLink();
+        const id = link && routeIds(link.href).track;
+        const own = native && readyToPatch() && isNum(id) && lyricsOf(id) && native.disabled;
+        if (!own) {
+            lyricsProxy?.remove();
+            lyricsProxy = undefined;
+            for (const hidden of document.querySelectorAll('[data-fkc-hidden]')) hidden.removeAttribute('data-fkc-hidden');
+            return;
+        }
+        if (lyricsProxy?.isConnected && lyricsProxy.previousElementSibling === native && lyricsProxy.dataset.fkcLyricsFor === id) return;
+        lyricsProxy?.remove();
+        lyricsProxy = native.cloneNode(true);
+        lyricsProxy.removeAttribute('id');
+        lyricsProxy.removeAttribute('data-fkc-hidden');
+        lyricsProxy.removeAttribute('data-disabled');
+        lyricsProxy.removeAttribute('aria-disabled');
+        lyricsProxy.disabled = false;
+        lyricsProxy.dataset.fkcLyricsFor = id;
+        native.setAttribute('data-fkc-hidden', '');
+        native.after(lyricsProxy);
+    }
+    window.addEventListener('click', (event) => {
+        const button = event.isTrusted && event.target instanceof Element && event.target.closest('button[data-fkc-lyrics-for]');
+        const media = siteMedia?.deref();
+        if (!button) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        if (lyricsPanel) closeLyrics();
+        else void openLyrics(button.dataset.fkcLyricsFor, media);
+    }, true);
+
+    // Страницу удалённого альбома сервер Яндекса отдаёт как «Ничего не нашлось»: рисуем её из базы.
+    const albumTracks = (id) => (albumMeta(id)?.volumes ?? []).flat().map(idOf).filter((track) => getReplacementUrl(track));
+    const trackName = (id) => getMeta().tracks[id]?.title || 'Трек №' + id;
+    function duration(ms) {
+        if (!(ms > 0)) return '';
+        const seconds = Math.round(ms / 1000);
+        return Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+    }
+    const node = (tag, className, text) => {
+        const element = document.createElement(tag);
+        if (className) element.className = className;
+        if (text) element.textContent = text;
+        return element;
+    };
+    let albumPage;
+    function clearAlbumPage() {
+        if (!albumPage) return;
+        for (const hidden of albumPage.hidden) hidden.style.removeProperty('display');
+        albumPage.root.remove();
+        albumPage = undefined;
+    }
+    function presentAlbumPage() {
+        const id = /^\/album\/(\d+)\/?$/.exec(location.pathname)?.[1];
+        const album = readyToPatch() && id && albumMeta(id);
+        const queue = album ? albumTracks(id) : [];
+        if (albumPage && (albumPage.id !== id || !albumPage.root.isConnected)) clearAlbumPage();
+        if (albumPage || !queue.length || !album.title) return;
+        const stub = Array.from(document.querySelectorAll('h1, h2, h3, div, p, span'))
+            .find((element) => !element.children.length && element.textContent.trim() === 'Ничего не нашлось');
+        if (!stub) return;
+        let host = stub;
+        while (host.parentElement && host.parentElement !== document.body && !host.querySelector('button, a[href="/"]')) host = host.parentElement;
+        // Настоящая страница альбома занимает весь main, а не центрирующий блок заглушки.
+        host = stub.closest('main') ?? host;
+
+        const artists = (album.artists ?? []).map((artist) => artist.name).filter(Boolean).join(', ');
+        const year = albumDate(album) !== null ? String(new Date(albumDate(album)).getUTCFullYear()) : '';
+        let root = nativeAlbumPage(album, queue, { artists, year, cover: blobCover(album.coverUri) },
+            (track) => void playSeparate(track, trackName(track), queue));
+        if (root) {
+            root.setAttribute('data-fkc-album-page', id);
+            const hidden = Array.from(host.children);
+            for (const child of hidden) child.style.display = 'none';
+            host.append(root);
+            albumPage = { id, root, hidden };
+            return;
+        }
+        root = node('section', 'fkc-album-page');
+        root.setAttribute('data-fkc-album-page', id);
+        const top = node('header');
+        const cover = node('div', 'fkc-album-art');
+        const image = node('img');
+        image.alt = '';
+        cover.append(image);
+        void blobCover(album.coverUri)?.then((url) => { if (url) image.src = url; });
+        const info = node('div');
+        const play = node('button', '', 'Слушать');
+        play.type = 'button';
+        play.setAttribute('data-fkc-play', queue[0]);
+        play.addEventListener('click', (event) => { if (event.isTrusted) void playSeparate(queue[0], trackName(queue[0]), queue); });
+        info.append(node('span', '', 'Альбом из базы F_ckCensor'), node('h1', '', album.title),
+            node('p', '', [artists, year].filter(Boolean).join(' • ')), play);
+        top.append(cover, info);
+        const list = node('ol');
+        queue.forEach((track, index) => {
+            const row = node('li');
+            const button = node('button');
+            button.type = 'button';
+            button.setAttribute('data-fkc-play', track);
+            button.append(node('span', '', String(index + 1)), node('strong', '', trackName(track)),
+                node('time', '', duration(getMeta().tracks[track]?.durationMs)));
+            button.addEventListener('click', (event) => { if (event.isTrusted) void playSeparate(track, trackName(track), queue); });
+            row.append(button);
+            list.append(row);
+        });
+        root.append(top, list);
+        const hidden = Array.from(host.children);
+        for (const child of hidden) child.style.display = 'none';
+        host.append(root);
+        albumPage = { id, root, hidden };
+    }
+
+    // Ссылки в копии панели и на странице удалённого альбома ведут через роутер сайта:
+    // обычный переход перезагрузил бы вкладку и остановил плеер расширения.
+    document.addEventListener('click', (event) => {
+        if (!event.isTrusted || event.defaultPrevented || event.button !== 0
+            || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || !(event.target instanceof Element)) return;
+        const anchor = event.target.closest('[data-fkc-bar] a[href], [data-fkc-album-page] a[href]');
+        const router = window.next?.router;
+        if (!anchor || typeof router?.push !== 'function') return;
+        const url = new URL(anchor.href, location.href);
+        if (url.origin !== location.origin) return;
+        event.preventDefault();
+        event.stopPropagation();
+        router.push(url.pathname + url.search);
+    }, true);
+
+    // Удалённый трек Яндекс не отдаёт: штатная кнопка в его строке открывает плеер расширения.
+    const rowTrack = (target) => {
+        for (let node = target; node && node !== document.body; node = node.parentElement) {
+            const ids = new Set(Array.from(node.querySelectorAll?.('a[href*="/track/"]') ?? [], (a) => routeIds(a.href).track));
+            if (ids.size === 1) return { id: [...ids][0], row: node };
+            if (ids.size > 1) break;
+        }
+        return null;
+    };
+    const ghostIds = () => [...new Set(Array.from(document.querySelectorAll('a[href*="/track/"]'), (a) => routeIds(a.href).track))].filter(isGhost);
+    document.addEventListener('click', (event) => {
+        if (!event.isTrusted || !readyToPatch() || !(event.target instanceof Element)) return;
+        const button = event.target.closest('button');
+        if (!button || button.closest('[data-fkc-player], [data-fkc-album-page]') || button.hasAttribute('data-fkc-play')
+            || !/воспроизв|слушать|пауза/i.test(button.getAttribute('aria-label') || button.textContent)) return;
+        if (button.closest('[class*="PlayerBar"]')) return;
+        const hit = rowTrack(button);
+        let id = hit?.id;
+        let queue = ghostIds();
+        // Кнопка на карточке или в шапке целиком удалённого альбома: играем его по порядку.
+        if (!hit) {
+            const link = button.closest('[class*="AlbumCard_root"]')?.querySelector('a[href*="/album/"]');
+            const album = link ? routeIds(link.href).album : /^\/album\/(\d+)\/?$/.exec(location.pathname)?.[1];
+            const all = album && albumMeta(album) ? albumTracks(album) : [];
+            if (all.length && all.every(isGhost)) { id = all[0]; queue = all; }
+        }
+        if (!isGhost(id)) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        void playSeparate(id, trackName(id), queue);
+    }, true);
+
+    function present() {
+        if (!document.body || (!database && !observer)) return;
+        observer ??= new MutationObserver(schedulePresentation);
+        observer.disconnect();
+        try {
+            const active = readyToPatch();
+            const meta = getMeta();
+            const { track: trackId, album: albumId, artist: artistId } = routeIds(location.href);
+            let currentLink;
+            let currentName;
+            for (const link of document.querySelectorAll('a[data-test-id="TRACK_TITLE"], a[class*="Meta_title__"], a[class*="Meta_albumLink__"]')) {
+                const { track: id } = routeIds(link.href);
+                const change = active && isNum(id) && meta.tracks[id];
+                const label = link.firstElementChild?.matches('span') ? link.firstElementChild : link;
+                const node = Array.from(label.childNodes).find((child) => child.nodeType === Node.TEXT_NODE && child.data.trim());
+                title(node, change?.title);
+                badge(link, Boolean(node && (change || (active && isNum(id) && database.replacements[id]))), id);
+                if (!currentLink && node && id && id === trackId) {
+                    currentLink = link;
+                    currentName = node.data;
+                }
+            }
+            const header = document.querySelector('h1 [class*="PageHeaderTitle_title__"]');
+            if (header) {
+                const change = active && (trackId ? meta.tracks[trackId] : albumId ? meta.albums[albumId] : meta.artists[artistId]);
+                title(header.firstChild, change?.title || change?.name);
+                badge(header, Boolean(change || (active && isNum(trackId) && database.replacements[trackId])), trackId);
+            }
+            const name = meta.tracks[trackId]?.title || header?.firstChild?.textContent || currentName || 'Трек №' + trackId;
+            presentTrackAction(trackId, header?.closest('h1') || currentLink, name);
+            presentCovers();
+            presentCardCovers();
+            presentAlbumPage();
+            rememberTemplate();
+            markPlaying();
+            presentSiteLyrics();
+            follower.refresh();
+        } finally {
+            if (readyToPatch()) observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href', 'disabled'] });
+        }
+    }
+
+    function schedulePresentation() {
+        if (presentationTimer) return;
+        presentationTimer = setTimeout(() => {
+            presentationTimer = undefined;
+            try { present(); } catch {}
+        }, 300);
+    }
+
+    document.addEventListener('DOMContentLoaded', schedulePresentation, { once: true });
+    window.addEventListener('popstate', schedulePresentation);
+    for (const method of ['pushState', 'replaceState']) {
+        const original = history[method];
+        history[method] = function (...args) {
+            const result = original.apply(this, args);
+            if (readyToPatch()) schedulePresentation();
+            return result;
+        };
+    }
+})();
+
+
+
+
+
+
