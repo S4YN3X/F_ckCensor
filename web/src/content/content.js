@@ -45,7 +45,8 @@
                 const lyricsPath = /^\/fcensor-data\/FkCensorData\/(?:refs\/heads\/main|main|[0-9a-f]{40})\/lyrics\/[^/]+$/;
                 const coverPath = /^\/fcensor-data\/FkCensorData\/(?:refs\/heads\/main|main|[0-9a-f]{40})\/covers\/[^/]+\.(?:png|jpe?g)$/i;
                 const pattern = kind === 'audio' ? audioPath : kind === 'cover' ? coverPath : lyricsPath;
-                const limit = kind === 'audio' ? 18 * 1024 * 1024 : kind === 'cover' ? 2 * 1024 * 1024 : 128 * 1024;
+                // звук бывает и во FLAC 24 бит: трек на 2–3 минуты весит 30–40 МБ
+                const limit = kind === 'audio' ? 64 * 1024 * 1024 : kind === 'cover' ? 2 * 1024 * 1024 : 128 * 1024;
                 if (url.origin === 'https://raw.githubusercontent.com' && !url.username && !url.password
                     && pattern.test(url.pathname)) {
                     const response = await fetch(url.href, {

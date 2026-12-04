@@ -1,7 +1,7 @@
 ﻿{
   "manifest_version": 3,
   "name": "F_ckCensor Web",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "minimum_chrome_version": "120",
   "description": "Подмены F_ckCensor для веб-версии Яндекс Музыки",
   "permissions": ["storage", "alarms"],

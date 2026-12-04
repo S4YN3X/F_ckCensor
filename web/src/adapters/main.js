@@ -46,6 +46,16 @@
         recent.delete(entry.url);
     }
 
+    function audioType(view) {
+        const ascii = (at, text) => [...text].every((c, i) => view[at + i] === c.charCodeAt(0));
+        if (ascii(0, 'ID3') || (view[0] === 0xff && (view[1] & 0xe0) === 0xe0)) return 'audio/mpeg';
+        if (ascii(0, 'fLaC')) return 'audio/flac';
+        if (ascii(0, 'OggS')) return 'audio/ogg';
+        if (ascii(4, 'ftyp')) return 'audio/mp4';
+        if (ascii(0, 'RIFF') && ascii(8, 'WAVE')) return 'audio/wav';
+        return null;
+    }
+
     function playbackUrl(id, original, currentRevision, timeout = downloadTimeout) {
         if (objectUrls.has(original)) {
             const entry = objectUrls.get(original);
@@ -57,13 +67,12 @@
             if (pendingAudio.size >= 3) return null;
             const pending = requestAsset('audio', id, timeout).then((bytes) => {
                 if (!readyToPatch() || currentRevision !== revision || !bytes?.byteLength) return null;
-                const view = new Uint8Array(bytes);
-                // MP3 upstream. Reject text/error pages that happen to arrive with status 200.
-                const mp3 = view[0] === 0xff && (view[1] & 0xe0) === 0xe0
-                    || view[0] === 0x49 && view[1] === 0x44 && view[2] === 0x33;
-                if (!mp3) return null;
-                const url = URL.createObjectURL(new Blob([bytes], { type: 'audio/mpeg' }));
-                while (objectUrls.size && (audioBytes + bytes.byteLength > 24 * 1024 * 1024 || objectUrls.size >= 6)) evictAudio();
+                // Формат — по сигнатуре: в базе не только MP3, но и FLAC, OGG и AAC в MP4.
+                // Текст и страницы ошибок, пришедшие со статусом 200, отбрасываются.
+                const type = audioType(new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 12)));
+                if (!type) return null;
+                const url = URL.createObjectURL(new Blob([bytes], { type }));
+                while (objectUrls.size && (audioBytes + bytes.byteLength > 96 * 1024 * 1024 || objectUrls.size >= 6)) evictAudio();
                 objectUrls.set(original, { url, size: bytes.byteLength });
                 audioBytes += bytes.byteLength;
                 return url;
