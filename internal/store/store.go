@@ -27,6 +27,9 @@ type Settings struct {
 	YMDir   string `json:"ymDir"`
 	// Metrics — анонимная статистика (по умолчанию включена; см. internal/app/metrics.go)
 	Metrics bool `json:"metrics"`
+	// ShowMenuBar — значок в строке меню macOS. Выключен — программа работает в фоне,
+	// окно открывается повторным запуском приложения
+	ShowMenuBar bool `json:"showMenuBar"`
 }
 
 // Zoom — масштаб интерфейса долей (1 = 100%).
@@ -132,13 +135,14 @@ func MigrateLegacy() {
 func Open() *Store {
 	s := &Store{path: filepath.Join(Dir(), "state.json")}
 	s.d.Settings = Settings{
-		Enabled:    true,
-		RestartYM:  true,
-		AutoUpdate: true,
-		HideToTray: true,
-		Animations: true,
-		UIScale:    100,
-		Metrics:    true,
+		Enabled:     true,
+		RestartYM:   true,
+		AutoUpdate:  true,
+		HideToTray:  true,
+		Animations:  true,
+		UIScale:     100,
+		Metrics:     true,
+		ShowMenuBar: true,
 	}
 	if raw, err := os.ReadFile(s.path); err == nil {
 		_ = json.Unmarshal(raw, &s.d)

@@ -382,7 +382,7 @@ button:disabled{cursor:default;opacity:.5}
         <button class="x" data-thx="hide" title="закрыть — до следующих исправленных треков" aria-label="закрыть">✕</button>
       </div>
 
-      <div class="hint">программа работает в трее — окно можно закрыть</div>
+      <div class="hint" id="bg-hint">программа работает в трее — окно можно закрыть</div>
     </section>
 
     <section class="page col" id="history">
@@ -457,7 +457,7 @@ button:disabled{cursor:default;opacity:.5}
         <div class="h1">о программе</div>
         <div class="sub" id="about-sub"></div>
       </div>
-      <div class="about-text">f<span class="spoiler">u</span>ckcensor работает в трее и подменяет зацензуренные версии треков в яндекс музыке на оригинальные. никаких аккаунтов и телеметрии.</div>
+      <div class="about-text">f<span class="spoiler">u</span>ckcensor работает <span id="about-where">в трее</span> и подменяет зацензуренные версии треков в яндекс музыке на оригинальные. никаких аккаунтов и телеметрии.</div>
       <div class="box">
         <div class="kv"><span>последняя проверка обновлений</span><span id="a-check"></span></div>
         <div class="kv"><span>версия яндекс музыки</span><span id="a-ym"></span></div>
@@ -498,15 +498,19 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 let S = null;
+// окно Mac помечает себя window.fkcPlatform = 'mac'; в Windows метки нет
+const MAC = window.fkcPlatform === 'mac';
 let filter = 'all';
 let tab = 'home';
 try { tab = localStorage.getItem('fkc-tab') || 'home'; } catch (_) {}
 
 const OPTS = [
-  ['autostart', 'запуск вместе с windows', 'стартует свёрнутым в трей'],
+  MAC ? ['autostart', 'запуск при входе в систему', 'стартует без окна, в строке меню']
+      : ['autostart', 'запуск вместе с windows', 'стартует свёрнутым в трей'],
   ['restartYM', 'перезапуск яндекс музыки', 'запускать клиент после установки или удаления патча'],
   ['autoUpdate', 'проверка обновлений', 'проверять новую версию при запуске'],
-  ['hideToTray', 'сворачивать в трей', 'крестик прячет окно, а не закрывает программу'],
+  ['hideToTray', MAC ? 'работать в фоне' : 'сворачивать в трей', 'крестик прячет окно, а не закрывает программу'],
+  ['showMenuBar', 'значок в строке меню', 'выключен — программа работает в фоне, окно открывается повторным запуском f_ckcensor', 'mac'],
   ['animations', 'анимации', 'плавные переходы между вкладками и появление элементов'],
   ['metrics', 'анонимная статистика', 'помогает понять, сколько нас и какие треки из базы чинить — анонимно, раз в день'],
 ];
@@ -745,7 +749,7 @@ function render() {
   // настройки: переключатели создаются один раз, дальше меняется только класс — чтобы рычажок переезжал
   $('ym-path').textContent = s.ymDir || 'не найдена';
   if (!$('opts').children.length) {
-    $('opts').innerHTML = OPTS.map(([k, label, desc]) =>
+    $('opts').innerHTML = OPTS.filter((o) => !o[3] || o[3] === window.fkcPlatform).map(([k, label, desc]) =>
       `<button class="opt" data-opt="${k}"><div class="txt"><b>${label}</b><span>${desc}</span></div><div class="sw"></div></button>`).join('');
   }
   $('opts').querySelectorAll('.opt').forEach((o) => o.classList.toggle('on', !!s.settings[o.dataset.opt]));
@@ -769,7 +773,11 @@ function render() {
     $('about-sub').dataset.ready = '1';
     initSpoilers($('about-sub'));
   }
-  $('about-ver').textContent = `${s.version}, go ${s.goVersion}, windows ${s.arch === 'amd64' ? 'x64' : s.arch}, by s4yn3x w/ <3`;
+  $('about-ver').textContent = `${s.version}, go ${s.goVersion}, ${MAC ? 'macos' : 'windows'} ${s.arch === 'amd64' ? 'x64' : s.arch}, by s4yn3x w/ <3`;
+  // где живёт программа, пока окно закрыто: трей Windows, строка меню Mac или просто фон
+  const where = !MAC ? 'в трее' : s.settings.showMenuBar ? 'в строке меню' : 'в фоне';
+  $('bg-hint').textContent = `программа работает ${where} — окно можно закрыть`;
+  $('about-where').textContent = where;
   const u = s.update;
   $('a-check').textContent = u.checking ? 'проверяем…' : u.checked ? fmtTime(u.checked) + (u.message ? ' — ' + u.message : '') : 'не проверялось';
   const patchText = { ok: 'патч установлен', outdated: 'патч устарел', broken: 'патч повреждён', none: 'патч не установлен', noym: '' }[s.patch];

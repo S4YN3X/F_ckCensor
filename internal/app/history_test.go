@@ -8,7 +8,7 @@ import (
 )
 
 func TestHistoryRecordsEveryTrack(t *testing.T) {
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	tempDataDir(t)
 	a := &App{store: store.Open(), listeners: map[int]func(){}, reachable: true}
 	np := func(id string, replaced bool) *ipc.NowPlaying {
 		return &ipc.NowPlaying{Title: "трек " + id, Artist: "исполнитель", Playing: true, TrackID: id, Replaced: replaced}
@@ -55,7 +55,7 @@ func TestHistoryRecordsEveryTrack(t *testing.T) {
 }
 
 func TestHistoryCustomTrackTitle(t *testing.T) {
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	tempDataDir(t)
 	a := &App{store: store.Open(), listeners: map[int]func(){}, reachable: true}
 	// свой трек из базы: в Яндекс Музыке его нет, название и исполнитель — только от клиента
 	a.YMSync(ipc.SyncRequest{Events: []ipc.Event{{Type: "replaced", TrackID: "600000001000005", Title: "Рустем", Artist: "Валентин Стрыкало", Cover: "x.y/c/%%"}}})

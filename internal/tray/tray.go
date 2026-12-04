@@ -61,8 +61,15 @@ func Run(a *app.App, openWindow func(), extra func()) {
 	systray.AddSeparator()
 	mQuit := systray.AddMenuItem("выход", "закрыть f_ckcensor")
 
+	onReopen(openWindow)
+	// видимость применяем и при запуске: macOS сама запоминает скрытый значок между запусками
+	var menuBarShown *bool
 	update := func() {
 		s := a.Snapshot()
+		if v := s.Settings.ShowMenuBar; menuBarShown == nil || *menuBarShown != v {
+			menuBarShown = &v
+			setVisible(v)
+		}
 		status := StatusTitle(s)
 		dot := "○ "
 		active := s.Patch == app.PatchOK && s.Enabled && s.Busy == ""

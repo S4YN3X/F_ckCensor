@@ -49,7 +49,7 @@ func sha(b []byte) string { h := sha256.Sum256(b); return "sha256:" + hex.Encode
 // testApp — программа версии v2.0.0 с «exe» во временной папке и обновлением при запуске.
 func testApp(t *testing.T, url string) (*App, string, chan string) {
 	t.Helper()
-	t.Setenv("LOCALAPPDATA", t.TempDir())
+	tempDataDir(t)
 	exe := filepath.Join(t.TempDir(), "FkCensor.exe")
 	if err := os.WriteFile(exe, []byte("old"), 0644); err != nil {
 		t.Fatal(err)
