@@ -2914,14 +2914,16 @@
     // Свои плейлисты пользователя: playlistUuid → { kind, title, cover }. Кнопка «Собрать без цензуры»
     // появляется только у своих плейлистов (чужой трек-лист в свой аккаунт не собираем) и не у
     // самих собранных «… (*)», чтобы не собирать сборку из сборки
-    let ownPlaylists = null, ownPlaylistsLoading = null, ownPlaylistsAt = 0;
-    const plCoverUri = (pl) => (pl && pl.cover && pl.cover.type === 'pic' && pl.cover.uri) || (pl && pl.ogImage) || '';
+    let ownPlaylists = null, ownPlaylistsLoading = null, ownPlaylistsFailedAt = 0;
+    // обложку переносим, только если у плейлиста своя картинка: мозаика из обложек треков
+    // меняется вместе с треками, и её пришлось бы перезаливать при каждой сборке
+    const plCoverUri = (pl) => (pl && pl.cover && pl.cover.type === 'pic' && pl.cover.uri) || '';
     function loadOwnPlaylists() {
         if (ownPlaylistsLoading) return ownPlaylistsLoading;
-        ownPlaylistsAt = Date.now();
         ownPlaylistsLoading = (async () => {
             const uid = await selfUid();
-            if (!uid) return ownPlaylists;
+            // без uid список не проверить: это сбой, а не «плейлист чужой»
+            if (!uid) throw new Error('нет uid');
             const lists = await apiJSON('users/' + uid + '/playlists/list');
             const built = new Set(Object.values(ugcPlaylistKinds()).map(Number));
             const out = {};
@@ -2930,16 +2932,27 @@
                 out[pl.playlistUuid] = { kind: pl.kind, title: pl.title || 'Плейлист', cover: plCoverUri(pl) };
             }
             ownPlaylists = out;
+            ownPlaylistsFailedAt = 0;
             return out;
-        })().catch(() => ownPlaylists).finally(() => { ownPlaylistsLoading = null; });
+        })().catch(() => { ownPlaylistsFailedAt = Date.now(); return ownPlaylists; }).finally(() => { ownPlaylistsLoading = null; });
         return ownPlaylistsLoading;
     }
-    // синхронно для кнопки: известен — отдаём, неизвестен — догружаем список (не чаще раза в 10 с)
+    // синхронно для кнопки: известен — отдаём; неизвестен — один раз перечитываем список
+    // (плейлист могли только что создать). Не нашёлся в свежем списке — чужой, больше не спрашиваем
+    const ownMissed = new Set(), ownAsking = new Set();
     function ownPlaylistByUuid(uuid) {
         if (!uuid) return null;
         const hit = ownPlaylists && ownPlaylists[uuid];
         if (hit) return hit;
-        if (Date.now() - ownPlaylistsAt > 10000) loadOwnPlaylists().then((m) => { if (m && m[uuid]) injectUncensoredButton(); });
+        if (ownMissed.has(uuid) || ownAsking.has(uuid)) return null;
+        // после сбоя (нет сети, нет uid) повторяем не чаще раза в 10 с: вызов идёт на каждое изменение DOM
+        if (ownPlaylistsFailedAt && Date.now() - ownPlaylistsFailedAt < 10000) return null;
+        ownAsking.add(uuid);
+        loadOwnPlaylists().then((m) => {
+            ownAsking.delete(uuid);
+            if (m && m[uuid]) injectUncensoredButton();
+            else if (!ownPlaylistsFailedAt) ownMissed.add(uuid);
+        });
         return null;
     }
 
@@ -3192,9 +3205,13 @@
     function injectPlaylistMenus() {
         document.querySelectorAll('[data-test-id="PLAYLIST_CONTEXT_MENU"]').forEach((menu) => {
             if (menu.querySelector('[data-fkc-menuitem]')) return;
-            // только на странице своего «Мне нравится» или своего плейлиста
+            // только меню из шапки своего «Мне нравится» или своего плейлиста: у карточек других
+            // плейлистов на той же странице меню такое же, но собрало бы оно открытый плейлист
             const ctx = uncensoredContext();
             if (!ctx || ctx.albumId) return;
+            const holder = menu.closest('[aria-labelledby]');
+            const opener = holder && document.getElementById(holder.getAttribute('aria-labelledby'));
+            if (!opener || !opener.closest('[data-test-id="PLAYLIST_HEADER_CONTEXT_MENU_BUTTON"]')) return;
             const items = [...menu.querySelectorAll('[role="menuitem"], [role="menuitemcheckbox"]')];
             if (!items.length) return;
             const item = makeMenuItem(items, 'Собрать без цензуры', () => openUncensoredDialog(ctx));
