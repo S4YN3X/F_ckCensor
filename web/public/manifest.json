@@ -1,0 +1,17 @@
+﻿{
+  "manifest_version": 3,
+  "name": "F_ckCensor Web",
+  "version": "0.2.6",
+  "minimum_chrome_version": "120",
+  "description": "Подмены F_ckCensor для веб-версии Яндекс Музыки",
+  "permissions": ["storage", "alarms"],
+  "host_permissions": ["https://api.github.com/*", "https://raw.githubusercontent.com/*", "https://pzomqvgckpgkshxhpite.supabase.co/*", "https://mrqlfhiqjinueibsxnof.supabase.co/*"],
+  "background": { "service_worker": "background.mjs", "type": "module" },
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "action": { "default_popup": "ui/popup.html", "default_icon": { "16": "icons/16.png", "32": "icons/32.png" } },
+  "options_ui": { "page": "ui/options.html", "open_in_tab": true },
+  "content_scripts": [
+    { "matches": ["https://music.yandex.ru/*"], "js": ["main.js"], "world": "MAIN", "run_at": "document_start" },
+    { "matches": ["https://music.yandex.ru/*"], "js": ["content.js", "report.js"], "css": ["artist-albums.css"], "run_at": "document_start" }
+  ]
+}
