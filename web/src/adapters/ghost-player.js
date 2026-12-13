@@ -25,6 +25,7 @@ let separatePlayer;
 let lyricsPanel;
 
 function closeLyrics() {
+    lyricsPanel?.controller.abort();
     lyricsPanel?.root.remove();
     lyricsPanel = undefined;
 }
@@ -33,6 +34,7 @@ function closeSeparatePlayer() {
     closeLyrics();
     if (!separatePlayer) return;
     const { root, audio, cleanup } = separatePlayer;
+    separatePlayer.controller?.abort();
     separatePlayer = undefined;
     cleanup?.();
     markPlaying();
@@ -91,6 +93,7 @@ function floatingPlayer(audio) {
     document.body.append(root);
     return {
         root,
+        loading: (busy) => { audio.controls = !busy; },
         show: (id, label) => { title.textContent = label; },
         status: (text) => { status.textContent = text; },
     };
@@ -207,6 +210,7 @@ function barPlayer(native, audio) {
 
     return {
         root,
+        loading: (busy) => { if (play) play.disabled = busy; },
         cleanup: () => site?.removeEventListener('volumechange', copyVolume),
         show(id, label, info = {}) {
             const meta = getMeta().tracks[id] ?? {};
@@ -296,9 +300,9 @@ async function openLyrics(siteId, siteAudio) {
     list.textContent = 'Загружаем текст';
     root.append(header, list);
     document.body.append(root);
-    const panel = { root };
+    const panel = { root, controller: new AbortController() };
     lyricsPanel = panel;
-    const bytes = await requestAsset('lyrics', player.id, 4000);
+    const bytes = await requestAsset('lyrics', player.id, 4000, panel.controller.signal);
     if (lyricsPanel !== panel) return;
     if (!bytes) { list.textContent = 'Текст не загрузился'; return; }
     list.textContent = '';
@@ -349,7 +353,7 @@ function createSeparatePlayer() {
     audio.addEventListener('error', () => {
         if (separatePlayer === player && audio.getAttribute('src')) player.status('Не удалось воспроизвести файл из базы');
     });
-    audio.addEventListener('ended', () => { if (separatePlayer === player) step(1); });
+    audio.addEventListener('ended', () => { if (separatePlayer === player && audio.ended) step(1); });
     for (const type of ['play', 'pause', 'emptied']) audio.addEventListener(type, () => markPlaying());
     return player;
 }
@@ -361,20 +365,35 @@ async function playSeparate(id, label, queue, options = {}) {
     pauseSite();
     if (separatePlayer && !separatePlayer.root.isConnected) closeSeparatePlayer();
     const player = separatePlayer ??= createSeparatePlayer();
+    player.controller?.abort();
+    const controller = player.controller = new AbortController();
+    player.retry?.remove();
+    player.loading(true);
     player.id = id;
     player.handBack = options.handBack === true;
     player.queue = player.handBack ? [id] : queue?.includes(id) && queue.length > 1 ? queue : defaultQueue(id);
     player.audio.pause();
+    player.audio.removeAttribute('src');
+    player.audio.load();
     player.show(id, label, options.info);
     player.status('Загружаем файл из базы F_ckCensor');
     if (lyricsPanel) { closeLyrics(); void openLyrics(); }
-    const url = await playbackUrl(id, original, revision);
-    if (separatePlayer !== player || player.id !== id) return;
-    if (!url) { player.status('Файл из базы недоступен. Попробуйте ещё раз'); return; }
+    const url = await playbackUrl(id, original, revision, controller.signal);
+    if (controller.signal.aborted || separatePlayer !== player) return;
+    if (!url) {
+        player.status('Файл из базы недоступен');
+        const retry = player.retry = document.createElement('button');
+        retry.type = 'button';
+        retry.textContent = 'Повторить загрузку';
+        retry.addEventListener('click', () => void playSeparate(id, label, queue, options), { once: true, signal: controller.signal });
+        player.root.append(retry);
+        return;
+    }
+    player.loading(false);
     player.audio.src = url;
     if (player.handBack) notify('replacement');
     try { await nativePlay.call(player.audio); }
     catch {
-        if (!player.audio.error && separatePlayer === player) player.status('Нажмите воспроизведение');
+        if (!controller.signal.aborted && !player.audio.error && separatePlayer === player) player.status('Нажмите воспроизведение');
     }
 }

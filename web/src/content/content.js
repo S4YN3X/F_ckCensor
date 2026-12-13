@@ -8,6 +8,40 @@
     let lastCountAt = 0;
     let loading = 0;
     const waiting = [];
+    const jobs = new Map();
+
+    function pump() {
+        while (loading < 3 && waiting.length) {
+            const job = waiting.shift();
+            if (job.signal.aborted) continue;
+            loading++;
+            job.start();
+        }
+    }
+
+    function enqueue(message) {
+        const { stream, kind, timeout } = message;
+        if (jobs.has(stream) || !enabled) return;
+        const controller = new AbortController();
+        const signal = controller.signal;
+        const duration = kind === 'audio' ? Math.min(Math.max(Number(timeout) || 30000, 1000), 120000) : 4000;
+        const timer = setTimeout(() => controller.abort(), duration);
+        const finish = () => {
+            clearTimeout(timer);
+            jobs.delete(stream);
+        };
+        const job = { signal, start() {
+            void asset(message, signal).finally(() => { finish(); loading--; pump(); });
+        } };
+        signal.addEventListener('abort', () => {
+            const index = waiting.indexOf(job);
+            if (index >= 0) { waiting.splice(index, 1); finish(); }
+        }, { once: true });
+        jobs.set(stream, controller);
+        if (kind === 'audio') waiting.unshift(job);
+        else waiting.push(job);
+        pump();
+    }
 
     async function sync() {
         pending = true;
@@ -19,6 +53,9 @@
                 const reply = await chrome.runtime.sendMessage({ type: 'snapshot', revision });
                 if (!reply?.ok) return;
                 const next = reply.data;
+                if (!next.enabled || next.revision !== revision) {
+                    for (const controller of jobs.values()) controller.abort();
+                }
                 if (next.revision !== revision) data = next.data ?? null;
                 revision = next.revision;
                 enabled = next.enabled;
@@ -31,14 +68,11 @@
         }
     }
 
-    async function asset({ stream, kind, id, timeout }) {
+    async function asset({ stream, kind, id }, signal) {
         let bytes = null;
         const path = kind === 'audio' ? data?.replacements[id]?.url
             : kind === 'cover' ? data?.meta.albums[id]?.coverUri : data?.meta.tracks[id]?.__fckCensor?.lyrics;
         if (enabled && typeof path === 'string') {
-            // Не больше трёх загрузок разом. Остальные ждут, звук — первым в очереди, раньше обложек.
-            if (loading < 3) loading++;
-            else await new Promise((resolve) => (kind === 'audio' ? waiting.unshift(resolve) : waiting.push(resolve)));
             try {
                 const url = new URL(path.includes('://') ? path : 'https://' + path);
                 const audioPath = /^\/fcensor-data\/FkCensorData(?:_\d+)?\/(?:refs\/heads\/main|main|[0-9a-f]{40})\/tracks\/[^/]+$/;
@@ -51,7 +85,7 @@
                     && pattern.test(url.pathname)) {
                     const response = await fetch(url.href, {
                         credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
-                        signal: AbortSignal.timeout(kind === 'audio' ? Math.min(Math.max(Number(timeout) || 30000, 1000), 120000) - 300 : 2000),
+                        signal,
                     });
                     if (response.ok && response.body && Number(response.headers.get('content-length')) <= limit) {
                         bytes = await readAsset(response.body, limit);
@@ -59,11 +93,9 @@
                 }
             } catch {
                 // Возвращаем ответ сайта, если источник недоступен или ответ неполный.
-            } finally {
-                const next = waiting.shift();
-                if (next) next(); else loading--;
             }
         }
+        if (signal.aborted) return;
         window.postMessage({ source: 'fkc-extension', type: 'asset', stream, bytes }, { targetOrigin: origin, transfer: bytes ? [bytes] : [] });
     }
 
@@ -95,10 +127,11 @@
     window.addEventListener('message', (event) => {
         if (event.source !== window || event.origin !== origin || event.data?.source !== 'fkc-page' || !chrome.runtime?.id) return;
         const message = event.data;
+        if (message.type === 'cancel') jobs.get(message.stream)?.abort();
         if (message.type === 'ready') void sync();
         if (message.type === 'asset' && Number.isSafeInteger(message.stream) && message.stream > 0
             && ['audio', 'lyrics', 'cover'].includes(message.kind) && typeof message.id === 'string' && /^\d{1,20}$/.test(message.id)) {
-            void asset(message);
+            enqueue(message);
         }
         if (message.type === 'replacement' && enabled && Date.now() - lastCountAt >= 250) {
             lastCountAt = Date.now();

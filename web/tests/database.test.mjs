@@ -82,3 +82,17 @@ test('отбрасывает неизвестный источник и запр
     assert.deepEqual(Object.keys(decodeList(fixture).replacements), ['1', '2']);
     assert.throws(() => decodeList(JSON.parse('{"sources":[{"tracks":{"__proto__":{}}}]}')), /Формат/);
 });
+
+test('лимит учитывает байты UTF-8 без Content-Length и отменяет поток', async () => {
+    let cancelled = false;
+    const chunk = new TextEncoder().encode('я'.repeat(500001));
+    let calls = 0;
+    await assert.rejects(refreshList(null, async url => {
+        if (url === headUrl) throw Error('offline');
+        return new Response(new ReadableStream({
+            pull(controller) { calls++; controller.enqueue(chunk); },
+            cancel() { cancelled = true; },
+        }));
+    }), /слишком велик/);
+    assert.ok(cancelled && calls <= 4);
+});
