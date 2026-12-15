@@ -65,6 +65,23 @@ export function validCache(cache) {
         && checkMap(cache.data.meta.trackAlbums, (id) => typeof id === 'string' && idPattern.test(id));
 }
 
+async function boundedText(response, limit) {
+    if (!response.body || Number(response.headers.get('content-length')) > limit) {
+        await response.body?.cancel();
+        throw new Error('Недопустимый размер ответа');
+    }
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const chunks = [];
+    let size = 0;
+    for await (const bytes of response.body) {
+        size += bytes.byteLength;
+        if (size > limit) throw new Error('Список слишком велик');
+        chunks.push(decoder.decode(bytes, { stream: true }));
+    }
+    chunks.push(decoder.decode());
+    return chunks.join('');
+}
+
 export async function refreshList(cache, fetcher = fetch) {
     const get = (url, headers) => fetcher(url, {
         credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
@@ -77,7 +94,7 @@ export async function refreshList(cache, fetcher = fetch) {
         const response = await get(headUrl, headers);
         if (response.status === 304 && cache?.sha) return cache;
         if (response.ok) {
-            const sha = (await response.text()).trim();
+            const sha = (await boundedText(response, 256)).trim();
             if (shaPattern.test(sha)) head = { sha, headEtag: response.headers.get('etag') || '"' + sha + '"' };
         }
     } catch {
@@ -90,9 +107,7 @@ export async function refreshList(cache, fetcher = fetch) {
         const response = await get(url, headers);
         if (response.status === 304 && cache && url === listUrl) return cache;
         if (!response.ok) throw new Error('Источник ответил HTTP ' + response.status);
-        if (Number(response.headers.get('content-length')) > maxBytes) throw new Error('Список слишком велик');
-        const text = await response.text();
-        if (text.length > maxBytes) throw new Error('Список слишком велик');
+        const text = await boundedText(response, maxBytes);
         const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
         const digest = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
         const version = url === listUrl ? { branchEtag: response.headers.get('etag'), sha: null, headEtag: null } : head;

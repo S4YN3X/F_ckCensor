@@ -43,7 +43,8 @@
         const data = state.data;
         const replacement = kind === 'track' && data?.replacements[id];
         const key = replacement ? 'track-wrong' : kind;
-        const sent = state.reported[key + '_' + id];
+        const entry = state.reported[key + '_' + id];
+        const sent = typeof entry === 'string' ? entry : Date.now() - entry?.at < 90 * 86_400_000 ? entry.value : undefined;
         if (sent !== undefined && (!replacement || sent === replacement.url)) return { label: 'Уже отправлено', disabled: true };
         if (replacement) return { label: 'В замене цензура', key };
         if (data?.meta[kind === 'album' ? 'albums' : 'tracks'][id]) return { label: 'Уже подменяется', disabled: true };
@@ -149,7 +150,10 @@
     }
 
     document.addEventListener('DOMContentLoaded', () => {
-        new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true });
+        new MutationObserver((records) => {
+            if (records.some(({ target, addedNodes }) => target.closest?.('h1') || Array.from(addedNodes).some((node) => node.nodeType === 1
+                && !node.closest('[data-fkc-player], .fkc-overlay, .fkc-report, [data-fkc-web-badge]')))) schedule();
+        }).observe(document.body, { childList: true, subtree: true });
         schedule();
     }, { once: true });
     chrome.storage.onChanged.addListener((changes, area) => {

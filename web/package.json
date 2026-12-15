@@ -1,10 +1,10 @@
 {
   "name": "f_ckcensor-web",
-  "version": "0.2.7",
+  "version": "0.2.9",
   "private": true,
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node --test tests/database.test.mjs",
+    "test": "node --test tests/database.test.mjs tests/report.test.mjs",
     "test:browser": "node --test tests/browser.test.mjs"
   },
   "devDependencies": {

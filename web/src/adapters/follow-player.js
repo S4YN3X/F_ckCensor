@@ -4,10 +4,13 @@ function createPlaybackFollower({ track, barTrack = () => undefined, load, nativ
     // Неудачная попытка для того же источника и трека не повторяется на каждом timeupdate.
     let attempted;
     let retryAt = 0;
+    let retryKey;
+    let retryAfter = 0;
 
     function stop() {
         if (!active) return;
         const { media, audio, restore, deadline } = active;
+        active.controller.abort();
         active = undefined;
         clearTimeout(deadline);
         restore?.();
@@ -58,6 +61,7 @@ function createPlaybackFollower({ track, barTrack = () => undefined, load, nativ
         const { audio, media } = current;
         if (active !== current) return;
         if (!sameTrack(current) || media.paused || media.ended || !Number.isFinite(audio.duration)) {
+            if (media.paused) attempted = undefined;
             stop();
             return;
         }
@@ -72,12 +76,18 @@ function createPlaybackFollower({ track, barTrack = () => undefined, load, nativ
             await nativePlay.call(audio);
             if (active !== current) return;
             if (!sameTrack(current) || media.paused || !silence(current)) {
+                if (media.paused) attempted = undefined;
                 stop();
                 return;
             }
             clearTimeout(current.deadline);
             onPlaying(current.id);
-        } catch { if (active === current) stop(); }
+        } catch {
+            if (active === current) {
+                if (media.paused) attempted = undefined;
+                stop();
+            }
+        }
     }
 
     async function follow(media) {
@@ -91,22 +101,36 @@ function createPlaybackFollower({ track, barTrack = () => undefined, load, nativ
             }
             return;
         }
-        stop();
+        if (active?.media === media && !sameTrack(active)) {
+            attempted = undefined;
+            stop();
+        }
         const candidate = track(media);
         if (!candidate || !media.currentSrc || media.paused || !Number.isFinite(media.duration) || media.duration <= 0) return;
         const key = media.currentSrc + '|' + candidate.id;
-        if (attempted === key) return;
+        if (attempted === key || (retryKey === key && performance.now() < retryAfter)) return;
+        stop();
         attempted = key;
         const audio = document.createElement('audio');
         audio.setAttribute('data-fkc-follow-audio', '');
         audio.hidden = true;
         audio.muted = true;
-        const current = { ...candidate, media, audio, source: media.currentSrc, lastSync: 0 };
+        const current = { ...candidate, controller: new AbortController(), media, audio, source: media.currentSrc, lastSync: 0 };
         active = current;
         let url;
         try { url = await load(current); } catch {}
         if (active !== current) return;
-        if (!url || !sameTrack(current) || media.paused) { stop(); return; }
+        if (!sameTrack(current) || media.paused) { attempted = undefined; stop(); return; }
+        if (!url) {
+            if (retryKey !== key) {
+                retryKey = key;
+                retryAfter = performance.now() + 3000;
+                attempted = undefined;
+            }
+            stop();
+            return;
+        }
+        retryKey = undefined;
         audio.addEventListener('loadedmetadata', () => void activate(current), { once: true });
         for (const event of ['error', 'ended']) {
             audio.addEventListener(event, () => {
@@ -125,10 +149,16 @@ function createPlaybackFollower({ track, barTrack = () => undefined, load, nativ
     function observe(media) {
         const matches = () => active?.media === media;
         for (const event of ['loadstart', 'emptied', 'ended', 'error']) {
-            media.addEventListener(event, () => { if (matches()) stop(); });
+            media.addEventListener(event, () => { if (matches()) { attempted = undefined; stop(); } });
         }
         for (const event of ['pause', 'waiting', 'seeking']) {
-            media.addEventListener(event, () => { if (matches()) active.audio.pause(); });
+            media.addEventListener(event, () => {
+                if (!matches()) return;
+                if (event === 'pause' && media.paused && !active.restore) {
+                    attempted = undefined;
+                    stop();
+                } else active.audio.pause();
+            });
         }
         // Панель плеера и Media Session обновляются позже события playing, поэтому трек сверяется повторно.
         media.addEventListener('timeupdate', () => {
@@ -154,8 +184,8 @@ function createPlaybackFollower({ track, barTrack = () => undefined, load, nativ
     }
 
     return {
-        follow, observe, refresh, owns: (media) => active?.audio === media,
-        stop: () => { attempted = undefined; stop(); },
+        follow, observe, refresh, following: (media) => Boolean(active && active.media === media && sameTrack(active)), owns: (media) => active?.audio === media,
+        stop: () => { retryKey = attempted = undefined; stop(); },
         // Остановка без сброса: этот же запуск трека не будет перехвачен повторно.
         halt: stop,
     };

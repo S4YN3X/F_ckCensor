@@ -12,7 +12,29 @@ function sourceLink(value) {
 }
 
 // Случайный id установки: нужен очереди только против повторов и спама.
-async function clientId() {
+let identity;
+function clientId() {
+    return identity ??= loadIdentity().catch((error) => { identity = undefined; throw error; });
+}
+
+let writes = Promise.resolve();
+const lifetime = 90 * 86_400_000;
+function remember(key, value) {
+    const job = writes.then(async () => {
+        const { reports = {} } = await local.get('reports');
+        const now = Date.now();
+        for (const [name, entry] of Object.entries(reports)) {
+            if (typeof entry === 'string') reports[name] = { value: entry, at: now };
+            else if (!entry || now - entry.at >= lifetime) delete reports[name];
+        }
+        reports[key] = { value, at: now };
+        await local.set({ reports });
+    });
+    writes = job.catch(() => {});
+    return job;
+}
+
+async function loadIdentity() {
     const stored = (await local.get('clientId')).clientId;
     if (stored) return stored;
     const id = crypto.randomUUID();
@@ -35,7 +57,9 @@ async function send(message, replacementUrl) {
     const wrong = message.wrong === true && kind === 'track' && Boolean(replacementUrl);
     const key = (wrong ? 'track-wrong' : kind) + '_' + id;
     const { reports = {} } = await local.get('reports');
-    if (reports[key] !== undefined && (!wrong || reports[key] === replacementUrl)) return false;
+    const entry = reports[key];
+    const sent = typeof entry === 'string' ? entry : Date.now() - entry?.at < lifetime ? entry.value : undefined;
+    if (sent !== undefined && (!wrong || sent === replacementUrl)) return false;
     const body = { track_id: Number(id), type: kind, replaced: false };
     // Жалоба на замену уходит только в очередь F_ckCensor: в базе FckCensor трека может не быть.
     const jobs = wrong ? [] : [postReport(REPORT_URL, reportKey(), body)];
@@ -53,6 +77,6 @@ async function send(message, replacementUrl) {
     jobs.push(postReport(OWN_REPORT_URL.replace(/[/]+$/, '') + '/rest/v1/reports', OWN_REPORT_KEY, own));
     const results = await Promise.allSettled(jobs);
     const ok = results.some((result) => result.status === 'fulfilled' && result.value);
-    if (ok) await local.set({ reports: { ...(await local.get('reports')).reports, [key]: wrong ? replacementUrl : '' } });
+    if (ok) await remember(key, wrong ? replacementUrl : '');
     return ok;
 }

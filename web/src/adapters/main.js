@@ -23,17 +23,24 @@
     let stream = 0;
     let audioBytes = 0;
 
-    function requestAsset(kind, id, timeout) {
+    function requestAsset(kind, id, timeout, signal) {
+        if (signal?.aborted) return Promise.resolve(null);
         const key = ++stream;
         return new Promise((resolve) => {
-            const timer = setTimeout(() => {
+            const cancel = () => {
+                if (!bridge.has(key)) return;
                 bridge.delete(key);
-                resolve(null);
-            }, timeout);
-            bridge.set(key, (bytes) => {
+                window.postMessage({ source: 'fkc-page', type: 'cancel', stream: key }, location.origin);
+                finish(null);
+            };
+            const timer = setTimeout(cancel, timeout);
+            function finish(bytes) {
                 clearTimeout(timer);
+                signal?.removeEventListener('abort', cancel);
                 resolve(bytes);
-            });
+            }
+            signal?.addEventListener('abort', cancel, { once: true });
+            bridge.set(key, finish);
             window.postMessage({ source: 'fkc-page', type: 'asset', kind, id, stream: key, timeout }, location.origin);
         });
     }
@@ -56,7 +63,16 @@
         return null;
     }
 
-    function playbackUrl(id, original, currentRevision, timeout = downloadTimeout) {
+    function playbackUrl(id, original, currentRevision, signal) {
+        if (signal?.aborted) return null;
+        if (signal) {
+            // Отменяем фоновые загрузки другого трека при явном выборе песни.
+            for (const [key, request] of pendingAudio) {
+                if (key === original || request.users.size) continue;
+                pendingAudio.delete(key);
+                request.controller.abort();
+            }
+        }
         if (objectUrls.has(original)) {
             const entry = objectUrls.get(original);
             objectUrls.delete(original);
@@ -65,8 +81,9 @@
         }
         if (!pendingAudio.has(original)) {
             if (pendingAudio.size >= 3) return null;
-            const pending = requestAsset('audio', id, timeout).then((bytes) => {
-                if (!readyToPatch() || currentRevision !== revision || !bytes?.byteLength) return null;
+            const entry = { original, controller: new AbortController(), users: new Set() };
+            entry.promise = requestAsset('audio', id, downloadTimeout, entry.controller.signal).then((bytes) => {
+                if (entry.controller.signal.aborted || !readyToPatch() || currentRevision !== revision || !bytes?.byteLength) return null;
                 // Формат — по сигнатуре: в базе не только MP3, но и FLAC, OGG и AAC в MP4.
                 // Текст и страницы ошибок, пришедшие со статусом 200, отбрасываются.
                 const type = audioType(new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 12)));
@@ -76,10 +93,25 @@
                 objectUrls.set(original, { url, size: bytes.byteLength });
                 audioBytes += bytes.byteLength;
                 return url;
-            }).finally(() => pendingAudio.delete(original));
-            pendingAudio.set(original, pending);
+            }).finally(() => {
+                if (pendingAudio.get(original) === entry) pendingAudio.delete(original);
+            });
+            pendingAudio.set(original, entry);
         }
-        return pendingAudio.get(original);
+        const entry = pendingAudio.get(original);
+        if (signal) {
+            const release = () => {
+                entry.users.delete(signal);
+                if (!entry.users.size && pendingAudio.get(original) === entry) {
+                    pendingAudio.delete(original);
+                    entry.controller.abort();
+                }
+            };
+            entry.users.add(signal);
+            signal.addEventListener('abort', release, { once: true });
+            return entry.promise.finally(() => signal.removeEventListener('abort', release));
+        }
+        return entry.promise;
     }
 
     // Окружение для фрагментов оригинального renderer: вместо глобальных переменных главного окна.
@@ -183,7 +215,13 @@
         followEnabled = state.followAudio === true;
         if (Number.isFinite(state.downloadTimeout)) downloadTimeout = state.downloadTimeout * 1000;
         if (!enabled || !followEnabled || state.revision !== revision) follower.stop();
-        if (!enabled || state.revision !== revision) closeSeparatePlayer();
+        if (!enabled || state.revision !== revision) {
+            closeSeparatePlayer();
+            clearAlbumPage();
+            clearCovers();
+            for (const entry of pendingAudio.values()) entry.controller.abort();
+            pendingAudio.clear();
+        }
         if (state.revision !== revision) {
             revision = state.revision;
             database = state.data ?? null;
@@ -393,7 +431,7 @@
         // Во время перехода между страницами панель может ненадолго пропасть: это не смена трека.
         barTrack: () => { const link = barLink(); return link && routeIds(link.href).track; },
         track: (media) => {
-            if (!followEnabled || !readyToPatch() || findMedia(media.currentSrc)) return null;
+            if (siteMedia?.deref() !== media || /^data:/.test(media.currentSrc) || media.duration <= 1 || !followEnabled || !readyToPatch() || findMedia(media.currentSrc)) return null;
             const link = barLink();
             const id = link && routeIds(link.href).track;
             const url = isNum(id) && asset(database.replacements[id]?.url, 'audio');
@@ -406,7 +444,7 @@
             if (title && !names.some((name) => name === title || name.includes(title) || title.includes(name))) return null;
             return { id, url };
         },
-        load: ({ id, url }) => playbackUrl(id, url, revision),
+        load: ({ id, url, controller }) => playbackUrl(id, url, revision, controller.signal),
         onPlaying: () => notify('replacement'),
         // Превью для гостей и без подписки длится 30 с: его плеер расширения не подменяет.
         onMismatch: (id, media) => {
@@ -429,7 +467,10 @@
     let siteMedia;
     HTMLMediaElement.prototype.play = function (...args) {
         if (this === separatePlayer?.audio || follower.owns(this)) return nativePlay.apply(this, args);
-        if (!observed.has(this) && this instanceof HTMLMediaElement) {
+        if (!observed.has(this) && this instanceof HTMLAudioElement) {
+            if (this.controls && !this.closest('[class*="CommonLayout_playerBar"], [data-test-id="VIBE_PLAYERBAR"]')) {
+                return nativePlay.apply(this, args);
+            }
             observed.add(this);
             follower.observe(this);
             this.addEventListener('ended', () => lastSources.delete(this));
@@ -437,11 +478,14 @@
                 // Служебные щелчки (data:), реклама без звука и видеоролики треком не считаются.
                 if (this.tagName === 'AUDIO' && !this.muted && !/^data:/.test(this.currentSrc || this.src)
                     && !(this.duration <= 1)) {
+                    const previous = siteMedia?.deref();
+                    if (previous && previous !== this && !previous.ended
+                        && (!previous.paused || follower.following(previous))) return;
                     siteMedia = new WeakRef(this);
                     // Пользователь запустил трек Яндекса: возвращаем штатную панель.
                     closeSeparatePlayer();
                 }
-                if (followEnabled) void follower.follow(this);
+                if (followEnabled && siteMedia?.deref() === this) void follower.follow(this);
                 if (!readyToPatch()) return;
                 const src = this.currentSrc || this.src;
                 if (!src || lastSources.get(this) === src) return;
@@ -553,21 +597,76 @@
         const match = /raw\.githubusercontent\.com\/fcensor-data\/FkCensorData\/[^\s"')]*\/covers\/(\d+)\.(?:png|jpe?g)/i.exec(url);
         return match?.[1];
     }
-    async function loadCover(id) {
+    let coverBytes = 0;
+    let coverCount = 0;
+    let coverController = new AbortController();
+    function clearCovers() {
+        coverController.abort();
+        coverController = new AbortController();
+        for (const entry of coverBlobs.values()) if (entry.url) URL.revokeObjectURL(entry.url);
+        coverBlobs.clear();
+        coverBytes = coverCount = 0;
+        for (const img of document.querySelectorAll('img[data-fkc-original-cover]')) {
+            if (img.src === img.dataset.fkcBlob) {
+                img.src = img.dataset.fkcOriginalCover;
+                if (img.dataset.fkcSrcset) img.srcset = img.dataset.fkcSrcset;
+            }
+            delete img.dataset.fkcOriginalCover;
+            delete img.dataset.fkcBlob;
+            delete img.dataset.fkcSrcset;
+        }
+        for (const box of document.querySelectorAll('[data-fkc-cover-box]')) {
+            box.querySelector(':scope > [data-fkc-cover]')?.remove();
+            box.removeAttribute('data-fkc-cover-box');
+        }
+    }
+
+    function cachedCover(id) {
+        const cached = coverBlobs.get(id);
+        if (cached) {
+            coverBlobs.delete(id);
+            coverBlobs.set(id, cached);
+            return cached.promise;
+        }
+        const entry = {};
+        entry.promise = loadCover(id, entry).then((url) => {
+            if (!url && coverBlobs.get(id) === entry) coverBlobs.delete(id);
+            return url;
+        });
+        coverBlobs.set(id, entry);
+        return entry.promise;
+    }
+    async function loadCover(id, entry) {
         const owner = Object.entries(getMeta().albums).find(([, album]) => coverKey(album.coverUri ?? '') === id)?.[0];
-        const bytes = owner && await requestAsset('cover', owner, 4000);
-        if (!bytes || bytes.byteLength > 2 * 1024 * 1024) { coverBlobs.delete(id); return null; }
+        const bytes = owner && await requestAsset('cover', owner, 4000, coverController.signal);
+        if (!bytes || bytes.byteLength > 2 * 1024 * 1024 || coverBlobs.get(id) !== entry) return null;
         const view = new Uint8Array(bytes);
         const mime = view[0] === 255 && view[1] === 216 ? 'image/jpeg' : view[0] === 137 && view[1] === 80 ? 'image/png' : null;
-        return mime && URL.createObjectURL(new Blob([bytes], { type: mime }));
+        if (!mime) return null;
+        for (const [key, old] of coverBlobs) {
+            if (coverBytes + bytes.byteLength <= 32 * 1024 * 1024 && coverCount < 100) break;
+            if (!old.url) continue;
+            URL.revokeObjectURL(old.url);
+            coverCount--;
+            coverBytes -= old.size;
+            coverBlobs.delete(key);
+        }
+        entry.size = bytes.byteLength;
+        coverCount++;
+        coverBytes += entry.size;
+        entry.url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+        return entry.url;
     }
-    function presentCovers() {
-        for (const image of document.querySelectorAll('img[src*="raw.githubusercontent.com/fcensor-data/"]')) {
+    function presentCovers(scope) {
+        for (const image of scope.querySelectorAll('img[src*="raw.githubusercontent.com/fcensor-data/"]')) {
             const id = coverKey(image.getAttribute('src'));
             if (!id) continue;
-            if (!coverBlobs.has(id)) coverBlobs.set(id, loadCover(id));
-            void coverBlobs.get(id).then((url) => {
-                if (!url || coverKey(image.getAttribute('src') ?? '') !== id) return;
+            void cachedCover(id).then((url) => {
+                if (!url || !image.isConnected || coverBlobs.get(id)?.url !== url
+                    || coverKey(image.getAttribute('src') ?? '') !== id) return;
+                image.dataset.fkcOriginalCover = image.src;
+                image.dataset.fkcBlob = url;
+                image.dataset.fkcSrcset = image.srcset;
                 image.removeAttribute('srcset');
                 image.src = url;
             });
@@ -578,8 +677,7 @@
     function blobCover(uri) {
         const id = githubCover(uri);
         if (!id) return null;
-        if (!coverBlobs.has(id)) coverBlobs.set(id, loadCover(id));
-        return coverBlobs.get(id);
+        return cachedCover(id);
     }
     // Клиент не может загрузить обложку из базы и рисует заглушку с нотой: кладём картинку поверх неё.
     function coverFor(container) {
@@ -590,16 +688,18 @@
         }
         return null;
     }
-    function presentCardCovers() {
-        for (const use of document.querySelectorAll('use')) {
+    function presentCardCovers(scope) {
+        for (const use of scope.querySelectorAll('use')) {
             if (!/#note/.test(use.getAttribute('href') ?? use.getAttribute('xlink:href') ?? '')) continue;
             const box = use.closest('svg')?.parentElement;
             if (!box || box.querySelector(':scope > [data-fkc-cover]') || box.closest('[data-fkc-bar]')) continue;
             let uri = null;
+            let card;
             for (let node = box.parentElement, depth = 0; node && depth < 7 && !uri; node = node.parentElement, depth++) {
                 // Общий контейнер списка содержит много треков: дальше строки или карточки не поднимаемся.
                 if (node.querySelectorAll('a[href*="/track/"]').length > 1) break;
                 uri = coverFor(node);
+                if (uri) card = node;
             }
             const url = uri && blobCover(uri);
             if (!url) continue;
@@ -608,7 +708,16 @@
             image.setAttribute('data-fkc-cover', '');
             box.setAttribute('data-fkc-cover-box', '');
             box.append(image);
-            void url.then((value) => { if (value) image.src = value; else image.remove(); });
+            void url.then((value) => {
+                if (!image.isConnected) return;
+                if (value && coverBlobs.get(githubCover(uri))?.url === value
+                    && card.contains(image) && coverFor(card) === uri) {
+                    image.src = value;
+                } else {
+                    image.remove();
+                    box.removeAttribute('data-fkc-cover-box');
+                }
+            });
         }
     }
 
@@ -795,17 +904,43 @@
         void playSeparate(id, trackName(id), queue);
     }, true);
 
+    const dirty = new Set();
+    let fullScan = true;
+    const titleSelector = 'a[data-test-id="TRACK_TITLE"], a[class*="Meta_title__"], a[class*="Meta_albumLink__"]';
+    const relevant = titleSelector + ', h1, a[href*="/track/"], img[src*="raw.githubusercontent.com"], use, [class*="CommonLayout_playerBar"], [class*="CommonTrack_root"]';
+    function changed(records) {
+        for (const record of records) {
+            const target = record.target.nodeType === Node.ELEMENT_NODE ? record.target : record.target.parentElement;
+            if (!target?.isConnected || target.closest('[data-fkc-lyrics], [data-fkc-player], [data-fkc-web-badge]')) continue;
+            const label = target.closest(titleSelector + ', h1');
+            if (label) dirty.add(label.matches(titleSelector) ? label : label.parentElement);
+            else if (record.type === 'attributes') {
+                if (target.matches('a, use, button, img[src*="raw.githubusercontent.com"]')) dirty.add(target.parentElement);
+            } else if (record.type === 'childList') {
+                for (const child of record.addedNodes) {
+                    if (child.nodeType === 1 && (child.matches(relevant) || child.querySelector(relevant)
+                        || (!albumPage && location.pathname.startsWith('/album/') && child.textContent.includes('Ничего не нашлось')))) dirty.add(child);
+                    if (child.nodeType === Node.TEXT_NODE && child.data.trim() === 'Ничего не нашлось') dirty.add(target);
+                }
+            }
+        }
+        if (dirty.size) schedulePresentation(false);
+    }
     function present() {
         if (!document.body || (!database && !observer)) return;
-        observer ??= new MutationObserver(schedulePresentation);
+        observer ??= new MutationObserver(changed);
         observer.disconnect();
         try {
+            const roots = fullScan || dirty.size > 80 ? [document] : [...dirty].filter((node) => node?.isConnected);
+            dirty.clear();
+            fullScan = false;
             const active = readyToPatch();
             const meta = getMeta();
             const { track: trackId, album: albumId, artist: artistId } = routeIds(location.href);
             let currentLink;
             let currentName;
-            for (const link of document.querySelectorAll('a[data-test-id="TRACK_TITLE"], a[class*="Meta_title__"], a[class*="Meta_albumLink__"]')) {
+            for (const root of roots) for (const link of root.matches?.(titleSelector)
+                ? [root] : root.querySelectorAll(titleSelector)) {
                 const { track: id } = routeIds(link.href);
                 const change = active && isNum(id) && meta.tracks[id];
                 const label = link.firstElementChild?.matches('span') ? link.firstElementChild : link;
@@ -824,20 +959,24 @@
                 badge(header, Boolean(change || (active && isNum(trackId) && database.replacements[trackId])), trackId);
             }
             const name = meta.tracks[trackId]?.title || header?.firstChild?.textContent || currentName || 'Трек №' + trackId;
-            presentTrackAction(trackId, header?.closest('h1') || currentLink, name);
-            presentCovers();
-            presentCardCovers();
+            if (header || currentLink || roots.includes(document)) presentTrackAction(trackId, header?.closest('h1') || currentLink, name);
+            if (active) for (const root of roots) {
+                const scope = root.matches?.('img, use') ? root.parentElement : root;
+                presentCovers(scope);
+                presentCardCovers(scope);
+            }
             presentAlbumPage();
             rememberTemplate();
-            markPlaying();
+            if (separatePlayer) markPlaying();
             presentSiteLyrics();
             follower.refresh();
         } finally {
-            if (readyToPatch()) observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href', 'disabled'] });
+            if (readyToPatch()) observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href', 'disabled', 'src'] });
         }
     }
 
-    function schedulePresentation() {
+    function schedulePresentation(full = true) {
+        if (full !== false) fullScan = true;
         if (presentationTimer) return;
         presentationTimer = setTimeout(() => {
             presentationTimer = undefined;
