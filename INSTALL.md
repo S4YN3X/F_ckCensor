@@ -4,6 +4,7 @@
 
 - [Windows](#windows)
 - [macOS](#macos)
+- [Linux](#linux)
 - [Android (бета)](#android-бета)
 - [Браузер: расширение для веб-версии](#браузер-расширение-для-веб-версии)
 - [iOS](#ios)
@@ -37,6 +38,21 @@ F_ckCensor сам находит Яндекс Музыку в `%LOCALAPPDATA%\Pr
 4. На главной нажми **установить**. macOS попросит разрешить F_ckCensor **управление приложениями** — разреши, иначе патч не встанет.
 
 Иконка программы появится в строке меню. Новые версии F_ckCensor ставит сам — для этого он должен лежать в «Программах». Версию 2.3.3 и старше обнови один раз вручную: скачай `.dmg` из релиза и замени приложение.
+
+## Linux
+
+Нужна установленная десктопная Яндекс Музыка (`.deb`, `.rpm` или пакет из AUR), а также библиотеки **GTK 3** и **WebKit2GTK 4.1** (обычно уже стоят; если нет: Ubuntu/Debian — `sudo apt install libgtk-3-0t64 libwebkit2gtk-4.1-0`, Arch — `sudo pacman -S gtk3 webkit2gtk-4.1`, Fedora — `sudo dnf install gtk3 webkit2gtk4.1`).
+
+1. Скачай `F_ckCensor-…-linux-amd64.tar.gz` (или отдельно бинарник `F_ckCensor-linux-amd64`) из [последнего релиза](https://github.com/S4YN3X/F_ckCensor/releases/latest) и распакуй в постоянную папку (например, `~/.local/bin/`).
+2. Дай права на запуск (`chmod +x F_ckCensor`) и запусти `./F_ckCensor`.
+3. На главной нажми **установить**. Если Яндекс Музыка стоит системно (в `/opt/yandex-music` или `/usr/lib/yandex-music`), система один раз запросит пароль администратора через Polkit (`pkexec`) для записи `app.asar`.
+4. Яндекс Музыка перезапустится сама. Готово.
+
+F_ckCensor сам ищет клиент в `/opt/yandex-music`, `/opt/Яндекс Музыка`, `/usr/lib/yandex-music` и через `.desktop`-файл. Если Яндекс Музыка скачана как **AppImage**, распакуй её командой `./YandexMusic.AppImage --appimage-extract` в постоянную папку и укажи её в **настройках** кнопкой **обзор** — тогда права администратора для патча не понадобятся.
+
+Иконка живёт в системном трее по D-Bus (`StatusNotifierItem`). Если в твоём окружении нет трея (например, чистый GNOME без расширения AppIndicator), окно можно снова открыть повторным запуском `F_ckCensor`.
+
+**Сборка из исходников:** нужны Go 1.25+, `pkg-config`, заголовки GTK 3 и WebKit2GTK 4.1 (`libgtk-3-dev libwebkit2gtk-4.1-dev` на Ubuntu/Debian). Сборка — `make build-linux`.
 
 ## Android (бета)
 

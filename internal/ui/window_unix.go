@@ -1,8 +1,10 @@
-// Окно программы на macOS. Трей (systray) и окно (WKWebView) на Mac не уживаются в одном
-// процессе: обоим нужен главный цикл Cocoa. Поэтому окно — отдельный процесс той же программы
-// (флаг --window, см. RunWindowProcess), а этот процесс отдаёт ему состояние и принимает
-// действия по локальной связи: 127.0.0.1, случайный порт и токен. Токен окно получает через
-// stdin, а не в аргументах: командную строку процесса видят другие пользователи Mac (ps).
+//go:build darwin || linux
+
+// Окно программы на macOS и Linux. Трей и окно живут в разных процессах одной и той же
+// программы (флаг --window, см. RunWindowProcess), чтобы не делить главный цикл GUI (Cocoa/GTK).
+// Основной процесс отдаёт окну состояние и принимает действия по локальной связи: 127.0.0.1,
+// случайный порт и токен. Токен окно получает через stdin, а не в аргументах: командную строку
+// процесса видят другие пользователи системы (ps).
 package ui
 
 import (
@@ -14,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -246,7 +249,11 @@ func (w *Window) action(name string, arg json.RawMessage) error {
 		return w.app.SetYMDir("")
 	case "browseYM":
 		go func() {
-			if dir := winutil.PickFolder(0, "Выберите приложение «Яндекс Музыка»"); dir != "" {
+			title := "Выберите папку Яндекс Музыки"
+			if runtime.GOOS == "darwin" {
+				title = "Выберите приложение «Яндекс Музыка»"
+			}
+			if dir := winutil.PickFolder(0, title); dir != "" {
 				if err := w.app.SetYMDir(dir); err != nil {
 					w.toast(err.Error())
 				}
@@ -282,11 +289,11 @@ func (w *Window) action(name string, arg json.RawMessage) error {
 		// заставку разворачивает сам процесс окна, шапку окна на Mac рисует система
 	case "donate":
 		if app.DonateURL != "" {
-			winutil.OpenURL(app.DonateURL)
+			go winutil.OpenURL(app.DonateURL)
 		}
 	case "open":
 		if url, ok := v.(string); ok && (url == app.RepoURL || len(url) > len(app.RepoURL) && url[:len(app.RepoURL)+1] == app.RepoURL+"/") {
-			winutil.OpenURL(url)
+			go winutil.OpenURL(url)
 		}
 	default:
 		return fmt.Errorf("неизвестное действие %q", name)

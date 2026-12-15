@@ -10,8 +10,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/getlantern/systray"
-
 	"github.com/S4YN3X/F_ckCensor/assets"
 	"github.com/S4YN3X/F_ckCensor/internal/app"
 	"github.com/S4YN3X/F_ckCensor/internal/ipc"
@@ -101,12 +99,12 @@ func Run(o Options) {
 			singleinstance.Acquire()
 			return err
 		}
-		systray.Quit()
+		tray.Quit()
 		return nil
 	}
 	win.OnClosed = func() {
 		if !a.Settings().HideToTray {
-			systray.Quit()
+			tray.Quit()
 		}
 	}
 
@@ -127,7 +125,7 @@ func Run(o Options) {
 	// — окно открывается свёрнутым, кнопкой на панели задач, с кнопкой «обновить»
 	a.OnPatchProblem = win.ShowMinimized
 
-	systray.Run(func() {
+	tray.RunLoop(func() {
 		tray.Run(a, win.Show, o.TrayItems)
 		switch {
 		case !startHidden:
