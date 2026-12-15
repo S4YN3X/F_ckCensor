@@ -86,18 +86,27 @@ type Store struct {
 }
 
 // Dir — папка данных программы: %LOCALAPPDATA%\F_ckCensor в Windows,
-// ~/Library/Application Support/F_ckCensor в macOS (там же её ищет скрипт в клиенте).
+// ~/Library/Application Support/F_ckCensor в macOS, $XDG_DATA_HOME/F_ckCensor в Linux
+// (там же её ищет скрипт в клиенте).
 func Dir() string { return filepath.Join(baseDir(), "F_ckCensor") }
 
 // LegacyDir — папка данных под старым названием программы (FkCensor).
 func LegacyDir() string { return filepath.Join(baseDir(), "FkCensor") }
 
 func baseDir() string {
-	if runtime.GOOS == "darwin" {
+	switch runtime.GOOS {
+	case "darwin":
 		home, _ := os.UserHomeDir()
 		return filepath.Join(home, "Library", "Application Support")
+	case "linux":
+		if dir := os.Getenv("XDG_DATA_HOME"); dir != "" {
+			return dir
+		}
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, ".local", "share")
+	default:
+		return os.Getenv("LOCALAPPDATA")
 	}
-	return os.Getenv("LOCALAPPDATA")
 }
 
 // RemoveLegacy удаляет папку старого названия, если в ней не осталось настроек

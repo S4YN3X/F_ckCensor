@@ -501,14 +501,16 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 let S = null;
-// окно Mac помечает себя window.fkcPlatform = 'mac'; в Windows метки нет
+// окно Mac/Linux помечает себя window.fkcPlatform = 'mac' | 'linux'; в Windows метки нет
 const MAC = window.fkcPlatform === 'mac';
+const LINUX = window.fkcPlatform === 'linux';
 let filter = 'all';
 let tab = 'home';
 try { tab = localStorage.getItem('fkc-tab') || 'home'; } catch (_) {}
 
 const OPTS = [
   MAC ? ['autostart', 'запуск при входе в систему', 'стартует без окна, в строке меню']
+      : LINUX ? ['autostart', 'запуск при входе в систему', 'стартует свёрнутым в трей']
       : ['autostart', 'запуск вместе с windows', 'стартует свёрнутым в трей'],
   ['restartYM', 'перезапуск яндекс музыки', 'запускать клиент после установки или удаления патча'],
   ['autoUpdate', 'проверка обновлений', 'проверять новую версию при запуске'],
@@ -776,7 +778,7 @@ function render() {
     $('about-sub').dataset.ready = '1';
     initSpoilers($('about-sub'));
   }
-  $('about-ver').textContent = `${s.version}, go ${s.goVersion}, ${MAC ? 'macos' : 'windows'} ${s.arch === 'amd64' ? 'x64' : s.arch}, by s4yn3x w/ <3`;
+  $('about-ver').textContent = `${s.version}, go ${s.goVersion}, ${MAC ? 'macos' : LINUX ? 'linux' : 'windows'} ${s.arch === 'amd64' ? 'x64' : s.arch}, by s4yn3x w/ <3`;
   // где живёт программа, пока окно закрыто: трей Windows, строка меню Mac или просто фон
   const where = !MAC ? 'в трее' : s.settings.showMenuBar ? 'в строке меню' : 'в фоне';
   $('bg-hint').textContent = `программа работает ${where} — окно можно закрыть`;

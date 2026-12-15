@@ -1,12 +1,16 @@
 BINARY = F_ckCensor.exe
+LINUX_BINARY = F_ckCensor
 GO = go
 
-.PHONY: build run clean tidy icon
+.PHONY: build build-linux run clean tidy icon
 
-# Только Windows: окно на WebView2, патч рассчитан на Windows-версию клиента.
-# -H=windowsgui убирает консольное окно при запуске.
+# Windows: окно на WebView2, -H=windowsgui убирает консольное окно при запуске.
 build:
 	GOOS=windows GOARCH=amd64 $(GO) build -ldflags "-H=windowsgui -s -w" -o $(BINARY) ./cmd/F_ckCensor
+
+# Linux: окно на GTK3 + WebKit2GTK-4.1, трей по D-Bus (StatusNotifierItem).
+build-linux:
+	CGO_ENABLED=1 GOOS=linux $(GO) build -trimpath -ldflags "-s -w" -o $(LINUX_BINARY) ./cmd/F_ckCensor
 
 # Значок exe: go build сам подхватывает .syso из папки пакета.
 # Пересобирать только при смене assets/icon_black.ico (нужен windres из MinGW).
@@ -20,4 +24,4 @@ tidy:
 	$(GO) mod tidy
 
 clean:
-	rm -f $(BINARY)
+	rm -f $(BINARY) $(LINUX_BINARY)

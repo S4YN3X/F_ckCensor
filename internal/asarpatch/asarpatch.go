@@ -365,14 +365,16 @@ func Inspect(asarPath, exePath, injectScript string) (State, error) {
 	}
 	// Считаем установку повреждённой, только если суммы текущего asar в exe нет, а одна из
 	// известных нам сумм есть: у клиента без проверки целостности суммы в exe нет вовсе.
-	needles := [][]byte{[]byte(hashHeader(headerJSON))}
-	for _, h := range knownHashes(asarPath) {
-		needles = append(needles, []byte(h))
-	}
-	if found, err := fileContains(exePath, needles...); err == nil && !found[0] {
-		for _, f := range found[1:] {
-			if f {
-				return Broken, nil
+	if exePath != "" {
+		needles := [][]byte{[]byte(hashHeader(headerJSON))}
+		for _, h := range knownHashes(asarPath) {
+			needles = append(needles, []byte(h))
+		}
+		if found, err := fileContains(exePath, needles...); err == nil && !found[0] {
+			for _, f := range found[1:] {
+				if f {
+					return Broken, nil
+				}
 			}
 		}
 	}
@@ -408,11 +410,38 @@ func AppVersion(asarPath string) string {
 	return pkg.Version
 }
 
+// FileWrite — файл, который нужно записать при установке или удалении патча.
+type FileWrite struct {
+	Path string
+	Data []byte
+}
+
+// WriteFilesFunc записывает один или несколько файлов патча за один шаг.
+type WriteFilesFunc func(files []FileWrite) error
+
+func defaultWriteFiles(files []FileWrite) error {
+	for _, f := range files {
+		if err := writeFileRetry(f.Path, f.Data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Patch ставит патч из любого состояния: на чистый asar, поверх старой версии скрипта
 // или поверх повреждённой установки. Патч собирается из исходного asar (сам файл
 // или бэкап), а контрольная сумма в exe меняется одной записью. Если exe записать
 // не удалось, asar возвращается к прежнему содержимому — клиент продолжит запускаться.
 func Patch(asarPath, exePath, injectScript string) error {
+	return PatchWith(asarPath, exePath, injectScript, nil)
+}
+
+// PatchWith — как Patch, но с заданной функцией записи файлов (на Linux используется,
+// чтобы при отсутствии прав на системную папку записать asar и бэкап через pkexec за один запрос).
+func PatchWith(asarPath, exePath, injectScript string, writeFn WriteFilesFunc) error {
+	if writeFn == nil {
+		writeFn = defaultWriteFiles
+	}
 	current, err := os.ReadFile(asarPath)
 	if err != nil {
 		return fmt.Errorf("read asar: %w", err)
@@ -423,14 +452,15 @@ func Patch(asarPath, exePath, injectScript string) error {
 	}
 
 	original := current
+	var writes []FileWrite
 	if bytes.Contains(curData, []byte(patchMarker)) {
 		if original, err = os.ReadFile(asarPath + ".bak"); err != nil {
 			return fmt.Errorf("бэкап исходного asar не найден: %w", err)
 		}
-	} else if err := writeFileRetry(asarPath+".bak", current); err != nil {
+	} else {
 		// Бэкап обновляем при каждой установке на чистый asar: после обновления клиента
 		// старый бэкап относится к другой версии и восстанавливать его нельзя.
-		return fmt.Errorf("backup: %w", err)
+		writes = append(writes, FileWrite{Path: asarPath + ".bak", Data: current})
 	}
 	patched, newHash, err := Build(original, injectScript)
 	if err != nil {
@@ -438,13 +468,16 @@ func Patch(asarPath, exePath, injectScript string) error {
 	}
 	origHash, _ := HeaderHash(original)
 
-	if err := writeFileRetry(asarPath, patched); err != nil {
+	writes = append(writes, FileWrite{Path: asarPath, Data: patched})
+	if err := writeFn(writes); err != nil {
 		return fmt.Errorf("write asar: %w", err)
 	}
-	candidates := append([]string{hashHeader(curHeader), origHash}, knownHashes(asarPath)...)
-	if err := replaceHashInExe(exePath, candidates, newHash); err != nil {
-		_ = writeFileRetry(asarPath, current)
-		return fmt.Errorf("запись контрольной суммы в exe: %w", err)
+	if exePath != "" {
+		candidates := append([]string{hashHeader(curHeader), origHash}, knownHashes(asarPath)...)
+		if err := replaceHashInExe(exePath, candidates, newHash); err != nil {
+			_ = writeFn([]FileWrite{{Path: asarPath, Data: current}})
+			return fmt.Errorf("запись контрольной суммы в exe: %w", err)
+		}
 	}
 
 	os.MkdirAll(filepath.Dir(hashCachePath), 0755)
@@ -498,6 +531,14 @@ func HeaderHash(asar []byte) (string, error) {
 
 // Unpatch восстанавливает asar из бэкапа и возвращает исходную сумму в exe.
 func Unpatch(asarPath, exePath string) error {
+	return UnpatchWith(asarPath, exePath, nil)
+}
+
+// UnpatchWith — как Unpatch, но с заданной функцией записи файлов.
+func UnpatchWith(asarPath, exePath string, writeFn WriteFilesFunc) error {
+	if writeFn == nil {
+		writeFn = defaultWriteFiles
+	}
 	current, err := os.ReadFile(asarPath)
 	if err != nil {
 		return fmt.Errorf("read asar: %w", err)
@@ -518,12 +559,14 @@ func Unpatch(asarPath, exePath string) error {
 		return fmt.Errorf("в бэкапе тоже стоит патч — переустановите яндекс музыку")
 	}
 
-	if err := writeFileRetry(asarPath, backup); err != nil {
+	if err := writeFn([]FileWrite{{Path: asarPath, Data: backup}}); err != nil {
 		return fmt.Errorf("restore asar: %w", err)
 	}
-	if err := replaceHashInExe(exePath, []string{hashHeader(curHeader)}, hashHeader(bakHeader)); err != nil {
-		_ = writeFileRetry(asarPath, current)
-		return fmt.Errorf("запись контрольной суммы в exe: %w", err)
+	if exePath != "" {
+		if err := replaceHashInExe(exePath, []string{hashHeader(curHeader)}, hashHeader(bakHeader)); err != nil {
+			_ = writeFn([]FileWrite{{Path: asarPath, Data: current}})
+			return fmt.Errorf("запись контрольной суммы в exe: %w", err)
+		}
 	}
 
 	os.Remove(hashCachePath)
