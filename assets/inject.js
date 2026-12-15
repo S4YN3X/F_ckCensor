@@ -4212,7 +4212,7 @@
         const orig = proto.isTrackDownloaded;
         proto.isTrackDownloaded = async function(trackId, ...rest) {
             // без сети замену не скачать — пусть лучше играет скачанный файл, чем тишина
-            if (getReplacementUrl(trackId) && navigator.onLine !== false) return false;
+            if (getReplacementUrl(trackId) && !offlineModeEnabled()) return false;
             return orig.call(this, trackId, ...rest);
         };
         console.log('[F_ckCensor] скачанные треки: для замен играет замена ✓');
@@ -4232,6 +4232,142 @@
         return true;
     }
 
+    // ---- Офлайн-загрузка замен ----
+    // Штатный загрузчик принимает только encraw, сохраняет ключ и затем расшифровывает
+    // файл AES-CTR. Плеер тоже запрашивает encraw, поэтому по params.transports отличать
+    // загрузку нельзя. Оборачиваем ресурс только у задачи скачивания, не у плеера.
+    function offlineModeEnabled() {
+        if (navigator.onLine === false) return true;
+        try {
+            // Настройки клиента хранятся через адаптер LocalStorage: { value, expires? }.
+            const setting = JSON.parse(localStorage.getItem('offlineMode'));
+            return !!(setting && setting.value === true &&
+                (!setting.expires || Date.now() <= new Date(setting.expires).getTime()));
+        } catch (_) { return false; }
+    }
+
+    async function prepareOfflineAudio(trackId, url, quality, options) {
+        const controller = new AbortController();
+        const signal = options && options.signal;
+        const abort = () => controller.abort();
+        if (signal) {
+            if (signal.aborted) abort();
+            else signal.addEventListener('abort', abort, { once: true });
+        }
+        const timeout = setTimeout(abort, 120000);
+        let plain;
+        try {
+            const response = await fetch(url, {
+                credentials: 'omit', cache: 'no-store', signal: controller.signal,
+            });
+            if (!response.ok) throw new Error('F_ckCensor: файл замены не скачался: HTTP ' + response.status);
+            plain = await response.arrayBuffer();
+        } finally {
+            clearTimeout(timeout);
+            if (signal) signal.removeEventListener('abort', abort);
+        }
+        if (!plain.byteLength) throw new Error('F_ckCensor: файл замены пуст');
+
+        // Свой ключ для своих байтов: ключи и зашифрованные файлы Яндекса не используются.
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        const key = await crypto.subtle.importKey('raw', bytes, { name: 'AES-CTR' }, false, ['encrypt']);
+        const encrypted = await crypto.subtle.encrypt({ name: 'AES-CTR', counter: new Uint8Array(16), length: 128 }, key, plain);
+        const info = makeDownloadInfo(null, trackId, url, quality);
+        info.transport = 'encraw';
+        info.key = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+        return { info, blob: new Blob([encrypted]) };
+    }
+
+    const offlineTasks = new WeakSet();
+    function wrapDownloadTask(task) {
+        const resource = task && task.getFileInfoResource;
+        if (!resource || offlineTasks.has(task) || typeof task.start !== 'function' ||
+            typeof resource.getFileInfo !== 'function' || typeof resource.getByteRange !== 'function') return false;
+
+        let audio = null;
+        const getFileInfo = async function(params, ...rest) {
+            const trackId = params && params.trackId;
+            const url = getReplacementUrl(trackId);
+            if (!url) return resource.getFileInfo(params, ...rest);
+            audio = await prepareOfflineAudio(trackId, url, params.quality, rest[0]);
+            // У задачи загрузки старый формат downloadInfo; новый ресурс читает fileInfo.
+            return { responseTime: 0, url: '', downloadInfo: audio.info, fileInfo: audio.info };
+        };
+        const getByteRange = async function(params, ...rest) {
+            if (!audio || !params || params.srcUrl !== audio.info.url) return resource.getByteRange(params, ...rest);
+            const size = audio.blob.size;
+            const start = params.start;
+            // end включительный; последний запрос клиента может иметь end === size.
+            const end = Math.min(params.end, size - 1);
+            if (!Number.isSafeInteger(start) || !Number.isSafeInteger(params.end) || start < 0 || start > end) {
+                throw new Error('F_ckCensor: неверный диапазон скачивания');
+            }
+            const data = await audio.blob.slice(start, end + 1).arrayBuffer();
+            return { data, contentLength: data.byteLength, contentRange: 'bytes ' + start + '-' + end + '/' + size };
+        };
+        task.getFileInfoResource = new Proxy(resource, {
+            get(target, name) {
+                if (name === 'getFileInfo') return getFileInfo;
+                if (name === 'getByteRange') return getByteRange;
+                const value = Reflect.get(target, name, target);
+                return typeof value === 'function' ? value.bind(target) : value;
+            },
+        });
+        const start = task.start;
+        task.start = async function(...args) {
+            try { return await start.apply(this, args); }
+            finally { audio = null; }
+        };
+        // Отмена остаётся штатной: клиент завершает текущий запрос, проверяет isStopped
+        // и очищает незавершённый файл. finally освобождает буфер и при отмене, и при ошибке.
+        offlineTasks.add(task);
+        return true;
+    }
+
+    const offlineDownloaders = new WeakSet();
+    function hookOfflineDownloader(controller) {
+        const manager = controller && controller.trackManager;
+        const downloader = manager && manager.downloader;
+        if (!downloader || offlineDownloaders.has(downloader) || typeof downloader.injectTask !== 'function') return false;
+        const injectTask = downloader.injectTask;
+        downloader.injectTask = function(task, ...rest) {
+            wrapDownloadTask(task);
+            return injectTask.call(this, task, ...rest);
+        };
+        offlineDownloaders.add(downloader);
+        return true;
+    }
+
+    const offlineManagers = new WeakSet();
+    function patchOfflineManager(proto) {
+        const tracks = Object.getOwnPropertyDescriptor(proto, 'tracksController');
+        if (offlineManagers.has(proto) || !tracks || typeof tracks.get !== 'function' || !tracks.configurable ||
+            typeof proto.init !== 'function' || typeof proto.createCacheController !== 'function') return false;
+        const attach = (instance) => {
+            try { hookOfflineDownloader(tracks.get.call(instance)); }
+            catch (e) { console.error('[F_ckCensor] перехват скачивания:', e && e.message); }
+        };
+        // Геттеры охватывают и уже созданный Slam: патч может загрузиться после init().
+        // Все контроллеры используют один загрузчик, в том числе скачивание альбома целиком.
+        for (const name of ['tracksController', 'albumsController', 'playlistsController', 'artistsController']) {
+            const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+            if (!descriptor || typeof descriptor.get !== 'function' || !descriptor.configurable) continue;
+            Object.defineProperty(proto, name, Object.assign({}, descriptor, {
+                get() { attach(this); return descriptor.get.call(this); },
+            }));
+        }
+        const init = proto.init;
+        proto.init = function(...args) {
+            const result = init.apply(this, args);
+            attach(this);
+            return result;
+        };
+        offlineManagers.add(proto);
+        return true;
+    }
+
+    let fileInfoReady = false;
+    let offlineReady = false;
     function hookFileInfo() {
     const webpackGlobal = window.webpackChunk_N_E;
     if (!webpackGlobal) return false;
@@ -4243,34 +4379,40 @@
 
     // Классы ресурса ищем по адресу запроса в исходнике модуля, а не по минифицированным именам:
     // так поиск переживает пересборку клиента.
-    const patched = [], localFirst = [];
+    const patched = [], localFirst = [], offline = [];
     for (const id in appRequire.m) {
         let src;
         try { src = appRequire.m[id].toString(); } catch(_) { continue; }
         const base = src.includes('"get-file-info"') || src.includes('"resources/v2/file-info"');
         const local = src.includes('localFileInfoProvider');
-        if (!base && !local) continue;
+        const downloads = src.includes('trackDownloadTaskParams') && src.includes('injectTask');
+        if (!base && !local && !downloads) continue;
         let mod;
         try { mod = appRequire(id); } catch(_) { continue; }
         for (const key in mod) {
             const C = mod[key];
-            if (typeof C === 'function' && C.prototype && typeof C.prototype.getFileInfo === 'function') {
+            if (typeof C !== 'function' || !C.prototype) continue;
+            if (typeof C.prototype.getFileInfo === 'function') {
                 if (base && patchResource(C.prototype)) patched.push(id);
                 if (local && patchLocalFirst(C.prototype)) localFirst.push(id);
             }
+            if (downloads && patchOfflineManager(C.prototype)) offline.push(id);
         }
     }
-    if (!patched.length) return false;
-    console.log('[F_ckCensor] file-info hooked ✓ (модули ' + patched.join(', ') + ')' +
-        (localFirst.length ? ', скачанные — модули ' + localFirst.join(', ') : ', класс скачанных треков не найден'));
-    return true;
+    if (patched.length) fileInfoReady = true;
+    if (offline.length) offlineReady = true;
+    if (patched.length || localFirst.length || offline.length) {
+        console.log('[F_ckCensor] file-info hooked ✓ (модули ' + patched.join(', ') + ')' +
+            ', локальные — ' + localFirst.join(', ') + ', скачивание — ' + offline.join(', '));
+    }
+    return fileInfoReady && offlineReady;
     }
 
     let attempts = 0;
     (function tryHook() {
         if (hookFileInfo()) return;
         if (++attempts < 150) setTimeout(tryHook, 200);
-        else console.error('[F_ckCensor] ресурс file-info не найден');
+        else console.error('[F_ckCensor] ' + (!fileInfoReady ? 'ресурс file-info не найден' : 'модуль скачивания замен не найден'));
     })();
 
     console.log('[F_ckCensor] Renderer inject OK, треков:', Object.keys(window.__fkCensorReplacements || {}).length);
