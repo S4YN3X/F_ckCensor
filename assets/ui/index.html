@@ -10,6 +10,9 @@
 try { document.documentElement.dataset.theme = localStorage.getItem('fkc-theme-applied') || 'light'; } catch (_) {}
 // Масштаб интерфейса из настроек (ставит программа до загрузки страницы)
 if (window.fkcZoom && window.fkcZoom !== 1) document.documentElement.style.zoom = window.fkcZoom;
+window.addEventListener('wheel', (event) => {
+  if (event.ctrlKey) event.preventDefault();
+}, { passive: false });
 // Окно открыто маленькой заставкой (флаг ставит программа до загрузки страницы)
 if (window.fkcSplash) document.documentElement.classList.add('splash-win');
 </script>

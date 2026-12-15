@@ -2,6 +2,8 @@
 ;(function() {
     'use strict';
 
+    let apiHeaders = null;
+
     // Список замен в формате list_v2.json — один, в организации fcensor-data: в нём и свои замены,
     // и всё из FckCensorData; звук разложен по репозиториям FkCensorData_NN (хранилища списка).
     // Два списка программа сводила сама, и расхождения между ними давали ошибки
@@ -633,7 +635,7 @@
         }
         const seen = seenAlbums[id] || {};
         // названия нет нигде: оно есть в волне ответа with-tracks — запрашиваем его один раз
-        if (a.title === undefined && !seen.title && !albumAsked.has(id + '/wave') && window.__fkcApiHeaders) {
+        if (a.title === undefined && !seen.title && !albumAsked.has(id + '/wave') && apiHeaders) {
             albumAsked.add(id + '/wave');
             apiFetch('albums/' + id + '/with-tracks').then((r) => r.json()).catch(() => {});
         }
@@ -665,7 +667,7 @@
     }
     const albumAsked = new Set();
     function seenAlbum(id) {
-        if (!seenAlbums[id] && !albumAsked.has(id) && window.__fkcApiHeaders) {
+        if (!seenAlbums[id] && !albumAsked.has(id) && apiHeaders) {
             albumAsked.add(id);
             apiFetch('albums/' + id).then((r) => r.json()).catch(() => {});
         }
@@ -1108,7 +1110,7 @@
 
     // Свои запросы к API идут с теми же заголовками, что и запросы клиента (вход пользователя,
     // версия клиента): без входа API помечает треки недоступными. Заголовки берём из запросов
-    // самого клиента; токен уходит только в API Яндекс Музыки, как и у клиента.
+    // самого клиента и храним в замыкании, чтобы не выставлять токен через window.
     const API_HEADERS = ['authorization', 'x-yandex-music-client', 'x-yandex-music-device', 'accept-language'];
     if (!window.__fkcFetchPatched) {
         window.__fkcFetchPatched = true;
@@ -1121,7 +1123,7 @@
                     if (h.has('authorization')) {
                         const keep = {};
                         for (const k of API_HEADERS) if (h.has(k)) keep[k] = h.get(k);
-                        window.__fkcApiHeaders = keep;
+                        apiHeaders = keep;
                     }
                     if (window.__fkCensorEnabled === true && url.split('?')[0] === API_PREFIX + 'collection/sync' && Object.values(window.__fkcLikes).some((l) => l && l.length)) {
                         const self = this;
@@ -1194,7 +1196,7 @@
     }
     function apiFetch(path, init) {
         // заголовки авторизации клиента и, поверх, заголовки самого запроса (например, content-type)
-        const headers = Object.assign({}, window.__fkcApiHeaders || {}, init && init.headers);
+        const headers = Object.assign({}, apiHeaders, init && init.headers);
         return fetch(API_PREFIX + path, Object.assign({}, init, { headers }));
     }
 
@@ -2074,7 +2076,25 @@
         if (meta.lastElementChild !== badge) meta.appendChild(badge);
     }
 
+    let rendererLoaded = false;
+    function refreshLoadedIndicator() {
+        const button = document.querySelector('[data-test-id="RELEASE_NOTES_BUTTON"]');
+        if (!button || button.querySelector('[data-fkc-loaded]')) return;
+
+        const icon = asteriskIcon();
+        icon.setAttribute('data-fkc-loaded', '');
+        icon.style.cssText = 'width:14px;height:14px;flex:none;margin-inline-start:4px';
+        const title = document.createElementNS(SVG_NS, 'title');
+        title.textContent = 'Скрипт F_ckCensor загружен';
+        icon.prepend(title);
+        button.style.display = 'inline-flex';
+        button.style.flexDirection = 'row';
+        button.style.alignItems = 'center';
+        button.appendChild(icon);
+    }
+
     function refreshBadges() {
+        if (rendererLoaded) refreshLoadedIndicator();
         document.querySelectorAll('[class*="Meta_titleContainer__"]').forEach(updateTrackTitle);
 
         const params = new URLSearchParams(location.search);
@@ -2260,34 +2280,20 @@
 
     function injectTrackMenus() {
         document.querySelectorAll('[data-test-id="TRACK_CONTEXT_MENU"], [data-test-id="VIBE_CONTEXT_MENU"]').forEach((menu) => {
-            if (menu.querySelector('[data-fkc-menuitem]')) return;
             const items = [...menu.querySelectorAll('[role="menuitem"]')];
-            // У аддона FckCensor (PulseSync) такой пункт уже есть — второй не нужен
-            if (!items.length || items.some((i) => i.textContent.trim() === 'Подменить трек')) return;
+            const templates = items.filter((item) => !item.hasAttribute('data-fkc-menuitem'));
+            if (!templates.length) return;
+            const has = (text) => items.some((item) => item.textContent.trim() === text);
+            const canReplace = !has('Подменить трек');
+            const canReport = !has('Сообщить о цензуре');
+            if (!canReplace && !canReport) return;
             const trackId = trackIdForMenu(menu);
             if (!trackId) return;
 
-            const item = items[0].cloneNode(true);
-            item.removeAttribute('data-test-id');
-            item.setAttribute('data-fkc-menuitem', '');
-            const label = item.querySelector('span') || item;
-            const icon = label.querySelector('svg');
-            while (label.firstChild) label.removeChild(label.firstChild);
-            if (icon) {
-                const use = icon.querySelector('use');
-                if (use) { use.setAttributeNS(XLINK_NS, 'xlink:href', BADGE_ICON); use.setAttribute('href', BADGE_ICON); }
-                label.appendChild(icon);
-            }
-            label.appendChild(document.createTextNode('Подменить трек'));
-            item.addEventListener('click', (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }));
-                openSpoofDialog(trackId);
-            }, true);
-            const before = items[2] || null;
-            if (before) before.parentElement.insertBefore(item, before);
-            else items[items.length - 1].parentElement.appendChild(item);
+            const before = templates[2] || null;
+            const parent = before ? before.parentElement : templates[templates.length - 1].parentElement;
+            if (canReplace) parent.insertBefore(makeMenuItem(templates, 'Подменить трек', () => openSpoofDialog(trackId)), before);
+            if (canReport) parent.insertBefore(makeMenuItem(templates, 'Сообщить о цензуре', () => openTrackReport(trackId), asteriskIcon), before);
         });
     }
 
@@ -2335,6 +2341,7 @@
         '.fkc-btn:disabled{cursor:default;background:var(--ym-controls-color-primary-default-disabled,#333);color:var(--ym-controls-color-primary-on_default-disabled,#4d4d4d)}',
         '.fkc-foot{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:6px}',
         '.fkc-foot-right{display:flex;gap:12px}',
+        '.fkc-foot>.fkc-foot-right{margin-left:auto}',
         '.fkc-toast{position:fixed;left:50%;bottom:120px;transform:translateX(-50%);z-index:2147483001;padding:12px 18px;border-radius:14px;',
         'font-size:14px;background:var(--ym-background-color-primary-enabled-popover,#1a1a1a);color:var(--ym-controls-color-secondary-text-enabled_variant,#fff);',
         'box-shadow:0 1px 20px rgba(0,0,0,.48);max-width:480px;text-align:center}',
@@ -2455,6 +2462,39 @@
 
     const coverUrl = (uri, size) => uri ? (uri.includes('://') ? uri : 'https://' + uri).replace('%%', size) : '';
 
+    function trackReportInfo(track) {
+        const album = track && track.albums && track.albums[0];
+        return {
+            title: (track && track.title) || '',
+            artists: ((track && track.artists) || []).map((a) => a.name).filter(Boolean).join(', '),
+            cover: (track && (track.coverUri || (album && album.coverUri))) || '',
+            albumId: album && album.id != null ? String(album.id) : '',
+        };
+    }
+
+    const openTrackReports = new Set();
+
+    async function openTrackReport(trackId) {
+        if (openTrackReports.has(trackId)) return;
+        const wrong = !!((window.__fkCensorReplacements || {})[trackId]);
+        const kind = wrong ? 'track-wrong' : 'track';
+        if (isReported(trackId, kind)) return showToast('Жалоба уже отправлена.');
+        if (!wrong && hasAnySpoof(trackId)) return showToast('Трек уже подменяется.');
+
+        openTrackReports.add(trackId);
+        try {
+            const answer = await askReportComment(kind);
+            if (answer === null) return;
+            let track = null;
+            try { track = (await fetchTracks([trackId]))[0] || null; } catch (_) {}
+            await reportCensor(trackId, false, trackReportInfo(track), 'track', {
+                comment: answer.comment, source: answer.source, wrong,
+            });
+        } finally {
+            openTrackReports.delete(trackId);
+        }
+    }
+
     async function openSpoofDialog(trackId) {
         ensureDialogCss();
         const existing = document.querySelector('.fkc-overlay');
@@ -2520,45 +2560,15 @@
         dlg.appendChild(audio);
 
         const foot = el('div', 'fkc-foot');
-        const report = el('button', 'fkc-btn fkc-primary', 'Сообщить о цензуре');
-        // Неактивная кнопка сама объясняет почему
-        // трек уже заменён из базы — можно пожаловаться, что в замене тоже цензура
-        const baseAudio = () => !!((window.__fkCensorReplacements || {})[trackId]);
-        function renderReport() {
-            if (baseAudio()) {
-                if (isReported(trackId, 'track-wrong')) { report.disabled = true; report.textContent = 'Уже отправлено'; }
-                else { report.disabled = false; report.textContent = 'В замене цензура'; }
-            }
-            else if (isReported(trackId)) { report.disabled = true; report.textContent = 'Уже отправлено'; }
-            else if (hasAnySpoof(trackId)) { report.disabled = true; report.textContent = 'Уже подменяется'; }
-            else { report.disabled = false; report.textContent = 'Сообщить о цензуре'; }
-        }
-        renderReport();
         const right = el('div', 'fkc-foot-right');
         const del = el('button', 'fkc-btn fkc-secondary', 'Удалить подмену');
         const apply = el('button', 'fkc-btn fkc-primary', 'Применить');
         right.appendChild(del);
         right.appendChild(apply);
-        foot.appendChild(report);
         foot.appendChild(right);
         dlg.appendChild(foot);
 
-        report.addEventListener('click', async () => {
-            const wrong = baseAudio();
-            const answer = await askReportComment(wrong ? 'track-wrong' : 'track');
-            if (answer === null) return;
-            report.disabled = true;
-            await reportCensor(trackId, false, reportInfo(), 'track', { comment: answer.comment, source: answer.source, wrong });
-            renderReport();
-        });
-
         const hasRemote = !!((window.__fkCensorReplacements || {})[trackId]);
-        const reportInfo = () => ({
-            title: shownTitle,
-            artists: ((track && track.artists) || []).map((a) => a.name).filter(Boolean).join(', '),
-            cover: coverUri || '',
-            albumId: track && track.albums && track.albums[0] && track.albums[0].id != null ? String(track.albums[0].id) : '',
-        });
         function renderStatus() {
             status.textContent = '';
             if (pickedFile) {
@@ -2616,7 +2626,7 @@
                 }
                 if (!rec.title && !rec.file) { closeDialog(); return; }
                 await saveLocalTrack(rec);
-                if (!saved) reportCensor(trackId, true, reportInfo());
+                if (!saved) reportCensor(trackId, true, trackReportInfo(track));
                 if (rec.title) {
                     document.querySelectorAll('a[data-test-id="TRACK_TITLE"]').forEach((a) => {
                         let id = null;
@@ -2720,14 +2730,19 @@
     }
 
     // Пункт меню «Подменить …» по образцу первого родного пункта
-    function makeMenuItem(items, text, onClick) {
+    function makeMenuItem(items, text, onClick, createIcon) {
         const item = items[0].cloneNode(true);
         item.removeAttribute('data-test-id');
         item.setAttribute('data-fkc-menuitem', '');
         const label = item.querySelector('span') || item;
         const icon = label.querySelector('svg');
         while (label.firstChild) label.removeChild(label.firstChild);
-        if (icon) {
+        if (createIcon) {
+            const customIcon = createIcon(icon?.getAttribute('class'));
+            customIcon.setAttribute('width', icon?.getAttribute('width') || '16');
+            customIcon.setAttribute('height', icon?.getAttribute('height') || '16');
+            label.appendChild(customIcon);
+        } else if (icon) {
             const use = icon.querySelector('use');
             if (use) { use.setAttributeNS(XLINK_NS, 'xlink:href', BADGE_ICON); use.setAttribute('href', BADGE_ICON); }
             label.appendChild(icon);
@@ -3986,6 +4001,7 @@
     // Окно перед отправкой: где цензура и, если знают, ссылка на версию без цензуры — с ней
     // модераторам не надо искать оригинал. Возвращает { comment, source } или null — передумали
     function askReportComment(kind) {
+        ensureDialogCss();
         return new Promise((resolve) => {
             const overlay = el('div', 'fkc-overlay');
             const dlg = el('div', 'fkc-dialog fkc-narrow');
@@ -4415,6 +4431,7 @@
         else console.error('[F_ckCensor] ' + (!fileInfoReady ? 'ресурс file-info не найден' : 'модуль скачивания замен не найден'));
     })();
 
+    rendererLoaded = true;
     console.log('[F_ckCensor] Renderer inject OK, треков:', Object.keys(window.__fkCensorReplacements || {}).length);
 })();
 `;
