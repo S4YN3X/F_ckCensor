@@ -4,6 +4,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/S4YN3X/F_ckCensor?style=flat-square&color=2196F3&label=Latest%20Release)](https://github.com/S4YN3X/F_ckCensor/releases/latest)
 [![Windows](https://img.shields.io/badge/Windows-10%2F11-0078D6?style=flat-square&logo=windows)](https://github.com/S4YN3X/F_ckCensor/releases)
 [![macOS](https://img.shields.io/badge/macOS-11%2B-000000?style=flat-square&logo=apple)](https://github.com/S4YN3X/F_ckCensor/releases)
+[![Linux](https://img.shields.io/badge/Linux-x64-FCC624?style=flat-square&logo=linux&logoColor=black)](https://github.com/S4YN3X/F_ckCensor/releases)
 [![Установка](https://img.shields.io/badge/гайд-установка-F57C00?style=flat-square)](INSTALL.md)
 [![FAQ](https://img.shields.io/badge/FAQ-частые_вопросы-8A2BE2?style=flat-square)](FAQ.md)
 
@@ -62,6 +63,7 @@ F_ckCensor встраивает скрипт в приложение Яндек�
 
 - [Windows](INSTALL.md#windows)
 - [macOS](INSTALL.md#macos)
+- [Linux](INSTALL.md#linux)
 - [Android (бета)](INSTALL.md#android-бета)
 - [Браузер: расширение для веб-версии](INSTALL.md#браузер-расширение-для-веб-версии)
 - [iOS](INSTALL.md#ios)
@@ -69,8 +71,8 @@ F_ckCensor встраивает скрипт в приложение Яндек�
 ## Удаление
 
 1. **Настройки** → **удалить патч** — Яндекс Музыка перезапустится с оригинальными файлами
-2. Выключи **запуск вместе с windows** и закрой программу через меню в трее
-3. Удали `F_ckCensor.exe` и папку `%LOCALAPPDATA%\F_ckCensor` с настройками и историей
+2. Выключи автозапуск и закрой программу через меню в трее
+3. Удали бинарник/приложение F_ckCensor и папку с настройками и историей (`%LOCALAPPDATA%\F_ckCensor` в Windows, `~/Library/Application Support/F_ckCensor` в macOS, `~/.local/share/F_ckCensor` в Linux)
 
 ## Поддерживаемые платформы
 
@@ -80,7 +82,7 @@ F_ckCensor встраивает скрипт в приложение Яндек�
 | macOS 11+ (Apple Silicon, Intel) | ✅ |
 | Android 9+ | ✅ (бета) |
 | Браузер (веб-версия Яндекс Музыки) | ✅ (автор — [Zomka](https://github.com/Zomka)) |
-| Linux     | 🚧 в планах |
+| Linux     | ✅ (бета) |
 | iOS       | 🚧 в разработке* |
 
 Прокси для iPhone от сообщества: [F_ckCensor Proxy](https://github.com/Zomka/F_ckCensor-Proxy) (не проверялось).
