@@ -1,0 +1,57 @@
+# Сборка и проверка F_ckCensor для Linux (amd64): бинарник и .tar.gz — в артефактах запуска.
+# Запускается при пуше в main, в PR, а также вручную (Actions → Linux → Run workflow).
+name: Linux
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "номер версии в программе (пусто — как в коде); старый — чтобы проверить автообновление"
+        required: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Зависимости сборки
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: Тесты и проверки
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+          node --test tests/offline-downloads.test.cjs
+
+      - name: Сборка
+        env:
+          FKC_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -o pipefail
+          bash packaging/linux/build.sh 2>&1 | tee build.log
+
+      # ошибка сборки — конец лога в аннотацию запуска, чтобы её было видно без входа
+      - name: Ошибка сборки
+        if: failure()
+        run: |
+          msg=$(tail -n 80 build.log | LC_ALL=C tr -cd '\n\40-\176' | sed -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=build::$msg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: F_ckCensor-linux
+          # в релиз кладутся оба: .tar.gz — для установки, F_ckCensor-linux-amd64 — для автообновления
+          path: |
+            dist/linux/*.tar.gz
+            dist/linux/F_ckCensor-linux-amd64
+          if-no-files-found: error
