@@ -109,12 +109,132 @@
         heading.after(button);
     }
 
+    const waveMenuSelector = '[data-test-id="VIBE_CONTEXT_MENU"]';
+    const wavePlayerSelector = '[data-test-id="VIBE_PLAYERBAR"], [class*="VibePlayerBar_root__"]';
+    const waveButtonSelector = '[data-test-id="VIBE_CONTEXT_MENU_BUTTON"]';
+    const navigateSelector = '[data-test-id="TRACK_CONTEXT_MENU_NAVIGATE_TO_TRACK"]';
+    const waveTitleSelector = '[data-test-id="VIBE_PLAYERBAR_TRACK_NAME"], [class*="VibePlayerbarTrackName_trackNameText__"]';
+
+    function trackAction(menu) {
+        return menu.querySelector(navigateSelector)
+            ?? Array.from(menu.querySelectorAll('button, a, [role="menuitem"]'))
+                .find((node) => /^(Перейти к треку|Go to track)$/i.test(textOf(node)));
+    }
+
+    function isWaveMenu(menu) {
+        if (menu.matches(waveMenuSelector)) return true;
+        if (menu.closest(waveMenuSelector) || menu.querySelector(waveMenuSelector)) return false;
+        if (menu.querySelector('[data-test-id^="VIBE_CONTEXT_MENU_"][data-test-id$="_ITEM"]')) return true;
+        const label = menu.getAttribute('aria-labelledby');
+        const trigger = label && document.getElementById(label);
+        if (trigger?.matches(waveButtonSelector)) return true;
+        const linked = menu.id && document.querySelector(waveButtonSelector)?.getAttribute('aria-controls') === menu.id;
+        const pin = /(?:закрепить|открепить) мою волну/i.test(menu.textContent);
+        return Boolean((linked || pin || trigger?.closest(wavePlayerSelector)) && trackAction(menu));
+    }
+
+    function menuTrackId(action) {
+        if (!action) return;
+        const link = action.closest('a[href]') ?? action.querySelector('a[href]');
+        const target = link && route(link.href);
+        if (target?.kind === 'track') return target.id;
+        // MAIN видит параметры открытого меню даже до первого события playing.
+        action.removeAttribute('data-fkc-menu-track');
+        action.dispatchEvent(new Event('fkc-wave-menu-id', { bubbles: true }));
+        const id = action.dataset.fkcMenuTrack;
+        action.removeAttribute('data-fkc-menu-track');
+        if (isNum(id)) return id;
+    }
+
+    function waveReportTarget(action) {
+        const players = Array.from(document.querySelectorAll(wavePlayerSelector));
+        const player = players.find((node) => isNum(node.dataset.fkcWaveTrack)) ?? players[0];
+        const id = menuTrackId(action) ?? player?.dataset.fkcWaveTrack;
+        if (!isNum(id)) return;
+        const metadata = navigator.mediaSession?.metadata;
+        const title = Array.from(player?.querySelectorAll('[class*="VibePlayerbarTrackName_trackNameText__"]') ?? [])
+            .find((element) => !element.closest('[aria-hidden="true"]')) ?? player?.querySelector(waveTitleSelector);
+        const artists = title?.querySelector('[class*="VibePlayerbarMeta_artists__"]')
+            ?? player?.querySelector('[class*="VibePlayerbarMeta_artists__"]');
+        const titleText = Array.from(title?.childNodes ?? [])
+            .filter((node) => node !== artists).map((node) => node.textContent).join('').trim();
+        return {
+            id,
+            info: {
+                title: (titleText || metadata?.title || '').slice(0, 300),
+                artists: (textOf(artists).replace(/\s*—\s*$/, '') || metadata?.artist || '').slice(0, 300),
+            },
+        };
+    }
+
+    function presentWaveMenus() {
+        for (const menu of document.querySelectorAll(waveMenuSelector + ', [role="menu"]')) {
+            if (!isWaveMenu(menu)) continue;
+            const previous = menu.querySelector('[data-fkc-wave-report]');
+            if (!state.enabled || !state.data) { previous?.remove(); continue; }
+
+            const action = trackAction(menu);
+            const id = waveReportTarget(action)?.id ?? '';
+            if (!id && !action) { previous?.remove(); continue; }
+            const current = status('track', id);
+            if (previous?.dataset.fkcWaveReport === id && previous.textContent === current.label) continue;
+            previous?.remove();
+            const sample = action ?? menu.querySelector('[role="menuitem"], button');
+            if (!sample) continue;
+            const item = el('button', sample.className, current.label);
+            const icon = sample.querySelector('svg');
+            if (icon) {
+                const flag = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                flag.setAttribute('class', icon.getAttribute('class') || '');
+                flag.setAttribute('aria-hidden', 'true');
+                flag.setAttribute('viewBox', '0 0 16 16');
+                flag.setAttribute('width', '16');
+                flag.setAttribute('height', '16');
+                const path = document.createElementNS(flag.namespaceURI, 'path');
+                path.setAttribute('d', 'M3 14V2m0 1c3-3 6 2 10-1v7c-4 3-7-2-10 1');
+                path.setAttribute('fill', 'none');
+                path.setAttribute('stroke', 'currentColor');
+                path.setAttribute('stroke-width', '1.5');
+                path.setAttribute('stroke-linejoin', 'round');
+                flag.append(path);
+                item.prepend(flag);
+            }
+            item.type = 'button';
+            item.disabled = Boolean(current.disabled);
+            item.setAttribute('role', 'menuitem');
+            item.setAttribute('data-fkc-menu', '');
+            item.dataset.fkcWaveReport = id;
+            item.addEventListener('click', (event) => {
+                if (!event.isTrusted || !state.enabled || !menu.isConnected) return;
+                const latest = waveReportTarget(trackAction(menu));
+                if (!latest) {
+                    showToast('Не удалось определить трек. Выберите «Перейти к треку» и отправьте жалобу на странице песни.');
+                    return;
+                }
+                if (id && latest.id !== id) {
+                    presentWaveMenus();
+                    showToast('Трек сменился. Выберите пункт ещё раз.');
+                    return;
+                }
+                void report('track', latest.id, latest.info);
+            });
+            // В начале меню могут быть отдельные группы для закрепления и повтора.
+            // Держим жалобу рядом с переходом к треку, в той же группе.
+            if (action) action.before(item);
+            else sample.parentElement.append(item);
+        }
+    }
+
     // Пункт в меню «…» строки трека.
     let menuTarget;
     // Клиент открывает меню уже на pointerdown и может останавливать click, поэтому слушаем window.
     window.addEventListener('pointerdown', (event) => {
         if (!event.isTrusted || !(event.target instanceof Element) || event.target.closest('[role="menu"]')) return;
         menuTarget = undefined;
+        if (event.target.closest(waveButtonSelector)) {
+            schedule();
+            return;
+        }
         for (let node = event.target.closest('button'); node && node !== document.body; node = node.parentElement) {
             const links = Array.from(node.querySelectorAll('a[href*="/track/"]'));
             const ids = new Set(links.map((a) => route(a.href)?.id));
@@ -127,7 +247,9 @@
     }, true);
 
     function presentMenu() {
-        const menu = menuTarget && state.enabled && state.data && document.querySelector('[role="menu"]');
+        presentWaveMenus();
+        const menu = menuTarget && state.enabled && state.data && Array.from(document.querySelectorAll('[role="menu"]'))
+            .find((node) => !node.closest(waveMenuSelector) && !node.querySelector(waveMenuSelector) && !isWaveMenu(node));
         if (!menu || menu.querySelector('[data-fkc-menu]')) return;
         const sample = menu.querySelector('[role="menuitem"]');
         if (!sample) return;
@@ -151,9 +273,10 @@
 
     document.addEventListener('DOMContentLoaded', () => {
         new MutationObserver((records) => {
-            if (records.some(({ target, addedNodes }) => target.closest?.('h1') || Array.from(addedNodes).some((node) => node.nodeType === 1
-                && !node.closest('[data-fkc-player], .fkc-overlay, .fkc-report, [data-fkc-web-badge]')))) schedule();
-        }).observe(document.body, { childList: true, subtree: true });
+            if (records.some(({ type, target, addedNodes }) => type === 'attributes' || target.parentElement?.closest(waveTitleSelector) || target.closest?.('h1')
+                || Array.from(addedNodes).some((node) => node.nodeType === 1
+                    && !node.closest('[data-fkc-player], .fkc-overlay, .fkc-report, [data-fkc-web-badge], [data-fkc-menu]')))) schedule();
+        }).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['data-fkc-wave-track'] });
         schedule();
     }, { once: true });
     chrome.storage.onChanged.addListener((changes, area) => {

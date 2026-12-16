@@ -4,6 +4,7 @@ import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { chromium } from 'playwright-core';
+import { testNativeControls } from './timeline.mjs';
 
 const music = 'https://music.yandex.ru';
 const api = 'https://api.music.yandex.ru';
@@ -134,7 +135,7 @@ test('Chrome MV3: оригинальная база, управление, ме�
         context = await launch(profile);
         await context.route(music + '/**', async (route) => route.fulfill({
             contentType: 'text/html; charset=utf-8',
-            headers: { 'content-security-policy': "default-src 'self'; connect-src https://api.music.yandex.ru blob:; media-src blob:; img-src 'self' blob: data:" },
+            headers: { 'content-security-policy': "default-src 'self'; connect-src https://api.music.yandex.ru blob:; media-src blob: https://media.example.net; img-src 'self' blob: data:" },
             body: '<!doctype html><h1><span class="PageHeaderTitle_title__test">Трек Яндекса</span></h1><div class="PlayerBarDesktopWithBackgroundProgressBar_root__test CommonLayout_playerBar__test"><a class="Meta_albumLink__bar" aria-label="Трек Трек Яндекса" href="/album/420/track/' + id + '"><span class="Meta_title__test">Трек Яндекса</span></a><button type="button" disabled aria-label="Включить текстомузыку">T</button></div><a class="Meta_albumLink__gASh6" href="/album/420/track/' + id2 + '"><span>Второй трек</span></a><audio id="site-audio"></audio><div class="CommonTrack_root__test"><a href="/album/421/track/' + ownId + '">Свой трек базы</a><button type="button" aria-label="Воспроизведение">▶</button></div><div class="ArtistPage_content__test"><section data-test-id="ARTIST_ALBUMS"><a href="/album/420">Релиз Яндекса</a></section></div>',
         }));
         await context.route(api + '/**', async (route) => {
@@ -186,6 +187,7 @@ test('Chrome MV3: оригинальная база, управление, ме�
             const response = await fetch(new Request(url, { headers, credentials: 'include' }));
             return response.clone().json();
         }, { url: api + path, auth });
+        await testNativeControls({ context, music, asset, id, yandex, get });
         const single = '/get-file-info?trackId=' + id;
         assert.match((await get(a, single)).downloadInfo.urls[0], /^blob:/);
         assert.match((await get(b, '/resources/v2/file-info?trackId=' + id)).urls[0], /^blob:/);
@@ -271,12 +273,13 @@ await a.getByRole('button', { name: 'Закрыть плеер F_ckCensor' }).cl
         assert.equal(await a.locator('#site-audio').evaluate((media) => media.muted || Object.hasOwn(media, 'muted')), false);
         // Короткая длительность фикстуры считается превью: плеер расширения её не перехватывает.
         assert.equal(await a.locator('[data-fkc-player]').count(), 0);
-        // Полный трек Яндекса другой длины: версию из базы целиком играет плеер расширения, Яндекс на паузе.
-        await startSite('Оригинальный трек', 17);
-        await a.locator('[data-fkc-player] audio').waitFor({ state: 'attached', timeout: 8000 });
-        await a.waitForFunction(() => document.querySelector('#site-audio').paused && document.querySelector('[data-fkc-player] audio')?.currentTime > 0);
-        // После окончания версии из базы управление возвращается штатному плееру.
-        await a.locator('[data-fkc-player]').waitFor({ state: 'detached', timeout: 10000 });
+        // Отличающаяся длительность и одна ссылка без подтверждения трека недостаточны.
+        await startSite('', 17);
+        await a.waitForFunction(() => window.fkcAttempted > 0, null, { timeout: 3000 });
+        await a.locator('[data-fkc-follow-audio]').waitFor({ state: 'detached', timeout: 5000 });
+        assert.equal(await a.locator('[data-fkc-player]').count(), 0);
+        const site = a.locator('#site-audio');
+        assert.deepEqual(await site.evaluate((media) => [media.paused, media.muted, Object.hasOwn(media, 'muted')]), [false, false, false]);
         await startSite('Оригинальный трек');
         await a.waitForFunction(() => {
             const alt = document.querySelector('[data-fkc-follow-audio]');

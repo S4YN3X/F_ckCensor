@@ -16,6 +16,7 @@
     const recent = new Map();
     const authenticatedFileResponses = new WeakSet();
     const protectedTracks = new Set();
+    const siteStreams = new Map();
     const failed = new Set();
     const bridge = new Map();
     const pendingAudio = new Map();
@@ -233,6 +234,7 @@
             lyricUrls.clear();
             lastReplacement = undefined;
             protectedTracks.clear();
+            siteStreams.clear();
             fkc.__fkcGhost.clear();
             searchIndex = searchIndexFor = null;
         }
@@ -242,16 +244,46 @@
     notify('ready');
 
     const filePath = /^\/(?:get-file-info|resources\/v2\/file-info)(\/batch)?$/;
+    const streamPlayerParams = ['container', 'codec', 'vsid', 'source_index'];
+    function streamKey(value) {
+        if (typeof value !== 'string' || !value.startsWith('https://')) return;
+        try {
+            const url = new URL(value);
+            url.hash = '';
+            // Sonata добавляет эти параметры к URL из file-info при запуске.
+            for (const param of streamPlayerParams) url.searchParams.delete(param);
+            return url.href;
+        } catch { return undefined; }
+    }
+
+    function rememberSiteStreams(id, urls) {
+        for (const url of urls) {
+            const key = streamKey(url);
+            if (!key) continue;
+            const previous = siteStreams.get(key);
+            siteStreams.delete(key);
+            // Один URL для нескольких треков не позволяет определить трек.
+            siteStreams.set(key, previous === undefined || previous === id ? id : null);
+            if (siteStreams.size > 256) siteStreams.delete(siteStreams.keys().next().value);
+        }
+    }
+
     async function replaceFileInfo(info, requestedIds, authenticated) {
         const id = String(info?.trackId);
         if (!isNum(id) || !requestedIds.has(id)) return info;
         if (info.error || info.preview || info.isPreview || info.quality === 'preview'
             || !Array.isArray(info.urls) || !info.urls.some((url) => typeof url === 'string' && url.startsWith('https://'))) return info;
+        if (authenticated && (info.key || info.transport === 'encraw' || info.transport === 'raw')) {
+            rememberSiteStreams(id, info.urls);
+            schedulePresentation(false);
+        }
         const original = asset(database.replacements[id]?.url, 'audio');
-        if (original && (info.key || info.transport === 'encraw')) {
-            if (protectedTracks.size >= 100) protectedTracks.delete(protectedTracks.values().next().value);
-            protectedTracks.add(id);
-            schedulePresentation();
+        if (info.key || info.transport === 'encraw') {
+            if (original && authenticated) {
+                if (protectedTracks.size >= 100) protectedTracks.delete(protectedTracks.values().next().value);
+                protectedTracks.add(id);
+                schedulePresentation();
+            }
             return info;
         }
         // Гостевой ответ только отмечается, подмена потока требует штатного авторизованного запроса.
@@ -268,6 +300,35 @@
         return makeDownloadInfo(info, id, url);
     }
 
+    let audioPrefetch;
+    function prefetchProtectedAudio(ids, items) {
+        const media = siteMedia?.deref();
+        if (!followEnabled || !media || media.paused || media.ended || audioPrefetch || !Array.isArray(items)) return;
+        const activeId = siteStreams.get(streamKey(media.currentSrc)) ?? barTrackId();
+        if (!activeId) return;
+        const nextId = [...ids].find((id) => isNum(id) && id !== activeId);
+        const info = items.find((item) => String(item?.trackId) === nextId);
+        if (!info || (!info.key && info.transport !== 'encraw')
+            || info.preview || info.isPreview || info.quality === 'preview' || info.error
+            || !Array.isArray(info.urls)
+            || !info.urls.some((url) => siteStreams.get(streamKey(url)) === nextId)) return;
+        const original = asset(database.replacements[nextId]?.url, 'audio');
+        if (!original || failed.has(original) || objectUrls.has(original) || pendingAudio.has(original)) return;
+
+        // Пакетный запрос идёт в порядке предзагрузки Яндекса. Версия из базы
+        // остаётся в кэше и включается только после фактического запуска трека.
+        const pending = playbackUrl(nextId, original, revision);
+        if (!pending) return;
+        audioPrefetch = pending;
+        void pending.catch(() => {}).finally(() => { if (audioPrefetch === pending) audioPrefetch = undefined; });
+    }
+
+    async function replaceBatch(items, ids, authenticated) {
+        const updated = await Promise.all(items.map((info) => replaceFileInfo(info, ids, authenticated)));
+        if (authenticated) prefetchProtectedAudio(ids, updated);
+        return updated;
+    }
+
     async function audioResult(data, url, batch, authenticated) {
         const ids = new Set(url.searchParams.get(batch ? 'trackIds' : 'trackId')?.split(',') ?? []);
         if (!ids.size || !data || data.error || url.searchParams.get('fromPromoLanding') === 'true' || url.searchParams.get('quality') === 'preview') return data;
@@ -276,12 +337,12 @@
         for (const key of batch ? ['downloadInfos', 'fileInfos'] : ['downloadInfo', 'fileInfo']) {
             if (body && Object.hasOwn(body, key)) {
                 const current = body[key];
-                body[key] = batch && Array.isArray(current) ? await Promise.all(current.map((info) => replaceFileInfo(info, ids, authenticated)))
+                body[key] = batch && Array.isArray(current) ? await replaceBatch(current, ids, authenticated)
                     : await replaceFileInfo(current, ids, authenticated);
                 return data;
             }
         }
-        const updated = batch && Array.isArray(body) ? await Promise.all(body.map((info) => replaceFileInfo(info, ids, authenticated)))
+        const updated = batch && Array.isArray(body) ? await replaceBatch(body, ids, authenticated)
             : await replaceFileInfo(body, ids, authenticated);
         if (body === data) return updated;
         data.result = updated;
@@ -426,45 +487,90 @@
     // В v4.1787 ссылка панели плеера не имеет data-test-id: берём первую ссылку на трек внутри панели.
     const barLink = () => document.querySelector(['[data-test-id="VIBE_PLAYERBAR"]', '[class*="CommonLayout_playerBar__"]',
         '[class*="PlayerBarDesktop"]', '[class*="PlayerBarMobile"]'].map((bar) => bar + ':not([data-fkc-bar]) a[href*="/track/"]').join(', '));
+    const wavePlayerSelector = '[data-test-id="VIBE_PLAYERBAR"], [class*="VibePlayerBar_root__"]';
+    const waveTitleSelector = '[data-test-id="VIBE_PLAYERBAR_TRACK_NAME"], [class*="VibePlayerbarTimecodeContent_trackName__"]';
+    // У «Перейти к треку» может не быть href. В таком меню React передаёт
+    // trackId компоненту navigate-to-track. Изолированному скрипту нужен только ID.
+    document.addEventListener('fkc-wave-menu-id', ({ target }) => {
+        if (!readyToPatch() || !(target instanceof HTMLElement)) return;
+        const menu = target.closest('[data-test-id="VIBE_CONTEXT_MENU"], [role="menu"]');
+        if (!menu) return;
+        for (let node = target.parentElement; node && menu.contains(node); node = node.parentElement) {
+            const key = Object.keys(node).find((name) => name.startsWith('__reactProps$'));
+            const children = key && node[key]?.children;
+            if (!Array.isArray(children)) continue;
+            const action = children.flat(3).find((child) => child?.key === 'navigate-to-track');
+            const id = String(action?.props?.trackId);
+            if (!isNum(id)) continue;
+            target.dataset.fkcMenuTrack = id;
+            return;
+        }
+    }, true);
+
+    const barTrackId = () => { const link = barLink(); return link && routeIds(link.href).track; };
     const follower = createPlaybackFollower({
         nativePlay,
         // Во время перехода между страницами панель может ненадолго пропасть: это не смена трека.
-        barTrack: () => { const link = barLink(); return link && routeIds(link.href).track; },
+        barTrack: barTrackId,
         track: (media) => {
             if (siteMedia?.deref() !== media || /^data:/.test(media.currentSrc) || media.duration <= 1 || !followEnabled || !readyToPatch() || findMedia(media.currentSrc)) return null;
-            const link = barLink();
-            const id = link && routeIds(link.href).track;
+            // В «Моей волне» панель может ещё показывать предыдущую песню.
+            // Точный URL потока из file-info связывает источник элемента с треком.
+            const streamId = siteStreams.get(streamKey(media.currentSrc));
+            if (streamId === null) return null;
+            const link = streamId ? null : barLink();
+            const id = streamId ?? (link && routeIds(link.href).track);
             const url = isNum(id) && asset(database.replacements[id]?.url, 'audio');
             if (!url || failed.has(url)) return null;
-            // Доступ проверяет сам сайт: штатный элемент уже играет полный поток. Превью отсекается сверкой длительности.
+            if (streamId) return { id, url, fromStream: true };
+            // У MediaSource URL непрозрачный. Для версий разной длины дополнительно
+            // требуем успешный file-info этого трека и совпадение названия в Media Session.
             const title = normText(navigator.mediaSession?.metadata?.title);
             const linkText = normText(Array.from(link.childNodes).filter((node) => !node.matches?.('[data-fkc-web-badge]'))
                 .map((node) => node.textContent).join(' '));
             const names = [linkText, normText(getMeta().tracks[id]?.title)].filter(Boolean);
             if (title && !names.some((name) => name === title || name.includes(title) || title.includes(name))) return null;
-            return { id, url };
+            const confirmedBlob = Boolean(title && protectedTracks.has(id)
+                && media.currentSrc.startsWith('blob:' + location.origin + '/'));
+            return { id, url, confirmedBlob };
         },
         load: ({ id, url, controller }) => playbackUrl(id, url, revision, controller.signal),
-        onPlaying: () => notify('replacement'),
-        // Превью для гостей и без подписки длится 30 с: его плеер расширения не подменяет.
-        onMismatch: (id, media) => {
-            if (media.duration < 45 || media.paused) return;
-            // Название, исполнители и обложка трека Яндекса: в базе для таких треков хранится только звук.
-            const bar = document.querySelector('[class*="CommonLayout_playerBar"]:not([data-fkc-bar])');
-            const text = (selector) => bar?.querySelector(selector)?.textContent.trim() || '';
-            const image = bar?.querySelector('img[class*="_cover"]');
-            const info = {
-                title: text('[class*="Meta_title__"]') || getMeta().tracks[id]?.title || '',
-                artists: text('[class*="Meta_artists"]'),
-                artistLinks: Array.from(bar?.querySelectorAll('[class*="Meta_artists"] a[href]') ?? [],
-                    (anchor) => ({ name: anchor.textContent.trim(), href: anchor.getAttribute('href') })),
-                cover: image?.currentSrc || image?.getAttribute('src') || '',
-                href: barLink()?.getAttribute('href') ?? undefined,
-            };
-            void playSeparate(id, info.title || trackName(id), [id], { handBack: true, info });
+        onPlaying: () => {
+            notify('replacement');
+            schedulePresentation(false);
         },
+        onStopped: () => schedulePresentation(false),
     });
     let siteMedia;
+    function streamTrackId(media) {
+        const src = media?.currentSrc;
+        return src && (siteStreams.get(streamKey(src)) ?? findMedia(src)?.record.id);
+    }
+
+    function handleSitePlaying(media, recheck = false) {
+        const previous = siteMedia?.deref();
+        const src = media.currentSrc || media.src;
+        if (recheck && (media === previous || !streamTrackId(media))) return;
+        if (!src || media.paused || media.ended || /^data:/.test(src) || !(media.duration > 1)) return;
+
+        if (previous !== media) {
+            if (media.muted || (previous && !previous.ended
+                && (!previous.paused || (follower.following(previous) && !streamTrackId(media))))) return;
+            if (previous && follower.following(previous)) follower.stop();
+            siteMedia = new WeakRef(media);
+        }
+        if (!media.muted) closeSeparatePlayer();
+
+        if (followEnabled) void follower.follow(media);
+        if (!readyToPatch()) return;
+        if (lastSources.get(media) !== src) {
+            lastSources.set(media, src);
+            lastReplacement = findMedia(src)?.record.id;
+            if (lastReplacement) notify('replacement');
+            schedulePresentation(false);
+        }
+    }
+
     HTMLMediaElement.prototype.play = function (...args) {
         if (this === separatePlayer?.audio || follower.owns(this)) return nativePlay.apply(this, args);
         if (!observed.has(this) && this instanceof HTMLAudioElement) {
@@ -473,26 +579,17 @@
             }
             observed.add(this);
             follower.observe(this);
-            this.addEventListener('ended', () => lastSources.delete(this));
-            this.addEventListener('playing', () => {
-                // Служебные щелчки (data:), реклама без звука и видеоролики треком не считаются.
-                if (this.tagName === 'AUDIO' && !this.muted && !/^data:/.test(this.currentSrc || this.src)
-                    && !(this.duration <= 1)) {
-                    const previous = siteMedia?.deref();
-                    if (previous && previous !== this && !previous.ended
-                        && (!previous.paused || follower.following(previous))) return;
-                    siteMedia = new WeakRef(this);
-                    // Пользователь запустил трек Яндекса: возвращаем штатную панель.
-                    closeSeparatePlayer();
-                }
-                if (followEnabled && siteMedia?.deref() === this) void follower.follow(this);
-                if (!readyToPatch()) return;
-                const src = this.currentSrc || this.src;
-                if (!src || lastSources.get(this) === src) return;
-                lastSources.set(this, src);
-                const hit = findMedia(src);
-                lastReplacement = hit?.record.id;
-                if (lastReplacement) notify('replacement');
+            this.addEventListener('ended', () => {
+                lastSources.delete(this);
+                if (siteMedia?.deref() === this) schedulePresentation(false);
+            });
+            this.addEventListener('emptied', () => {
+                if (siteMedia?.deref() === this) schedulePresentation(false);
+            });
+            this.addEventListener('playing', () => handleSitePlaying(this));
+            // При штатном сведении «Волны» второй элемент уже играет, когда первый останавливается.
+            this.addEventListener('timeupdate', () => {
+                if (siteMedia?.deref() !== this && !this.paused && !this.ended) handleSitePlaying(this, true);
             });
             this.addEventListener('error', () => {
                 const hit = findMedia(this.currentSrc || this.src || '');
@@ -564,9 +661,10 @@
         };
     }
 
-    function badge(parent, show, trackId) {
+    function badge(parent, show, beside) {
         if (!parent) return;
-        const current = parent.querySelector(':scope > [data-fkc-web-badge]');
+        const current = parent.querySelector(beside ? ':scope > [data-fkc-wave-badge]'
+            : ':scope > [data-fkc-web-badge]:not([data-fkc-wave-badge])');
         if (!show) { current?.remove(); return; }
         const label = 'Есть запись в базе F_ckCensor';
         const icon = current ?? document.createElementNS(SVG_NS, 'svg');
@@ -583,11 +681,38 @@
             path.setAttribute('stroke', 'currentColor');
             path.setAttribute('stroke-width', '1.6');
             icon.append(path);
-            parent.append(icon);
+            if (beside) icon.setAttribute('data-fkc-wave-badge', '');
+            else parent.append(icon);
         }
+        if (beside && beside.nextElementSibling !== icon) beside.after(icon);
         if (icon.getAttribute('aria-label') !== label) {
             icon.setAttribute('aria-label', label);
             icon.firstElementChild.textContent = label;
+        }
+        return icon;
+    }
+
+    function presentWaveBadge() {
+        const media = siteMedia?.deref();
+        const id = readyToPatch() && media && !media.ended
+            && (follower.playingTrack(media) ?? streamTrackId(media));
+        // Изолированный скрипт меню видит разметку, а не аудиоплеер из основного мира.
+        for (const player of document.querySelectorAll(wavePlayerSelector)) {
+            if (isNum(id)) {
+                if (player.dataset.fkcWaveTrack !== id) player.dataset.fkcWaveTrack = id;
+            } else {
+                player.removeAttribute('data-fkc-wave-track');
+            }
+        }
+        const show = isNum(id) && Boolean(database.replacements[id]);
+        const badges = new Set();
+        if (show) for (const title of document.querySelectorAll(waveTitleSelector)) {
+            // Отдельный элемент рядом с названием остаётся за пределами маски бегущей строки.
+            const icon = badge(title.parentElement, true, title);
+            if (icon) badges.add(icon);
+        }
+        for (const icon of document.querySelectorAll('[data-fkc-wave-badge]')) {
+            if (!badges.has(icon)) icon.remove();
         }
     }
 
@@ -907,12 +1032,12 @@
     const dirty = new Set();
     let fullScan = true;
     const titleSelector = 'a[data-test-id="TRACK_TITLE"], a[class*="Meta_title__"], a[class*="Meta_albumLink__"]';
-    const relevant = titleSelector + ', h1, a[href*="/track/"], img[src*="raw.githubusercontent.com"], use, [class*="CommonLayout_playerBar"], [class*="CommonTrack_root"]';
+    const relevant = titleSelector + ', ' + wavePlayerSelector + ', ' + waveTitleSelector + ', h1, a[href*="/track/"], img[src*="raw.githubusercontent.com"], use, [class*="CommonLayout_playerBar"], [class*="CommonTrack_root"]';
     function changed(records) {
         for (const record of records) {
             const target = record.target.nodeType === Node.ELEMENT_NODE ? record.target : record.target.parentElement;
             if (!target?.isConnected || target.closest('[data-fkc-lyrics], [data-fkc-player], [data-fkc-web-badge]')) continue;
-            const label = target.closest(titleSelector + ', h1');
+            const label = target.closest(titleSelector + ', ' + waveTitleSelector + ', h1');
             if (label) dirty.add(label.matches(titleSelector) ? label : label.parentElement);
             else if (record.type === 'attributes') {
                 if (target.matches('a, use, button, img[src*="raw.githubusercontent.com"]')) dirty.add(target.parentElement);
@@ -934,6 +1059,7 @@
             const roots = fullScan || dirty.size > 80 ? [document] : [...dirty].filter((node) => node?.isConnected);
             dirty.clear();
             fullScan = false;
+            presentWaveBadge();
             const active = readyToPatch();
             const meta = getMeta();
             const { track: trackId, album: albumId, artist: artistId } = routeIds(location.href);
@@ -946,7 +1072,7 @@
                 const label = link.firstElementChild?.matches('span') ? link.firstElementChild : link;
                 const node = Array.from(label.childNodes).find((child) => child.nodeType === Node.TEXT_NODE && child.data.trim());
                 title(node, change?.title);
-                badge(link, Boolean(node && (change || (active && isNum(id) && database.replacements[id]))), id);
+                badge(link, Boolean(node && (change || (active && isNum(id) && database.replacements[id]))));
                 if (!currentLink && node && id && id === trackId) {
                     currentLink = link;
                     currentName = node.data;
@@ -956,7 +1082,7 @@
             if (header) {
                 const change = active && (trackId ? meta.tracks[trackId] : albumId ? meta.albums[albumId] : meta.artists[artistId]);
                 title(header.firstChild, change?.title || change?.name);
-                badge(header, Boolean(change || (active && isNum(trackId) && database.replacements[trackId])), trackId);
+                badge(header, Boolean(change || (active && isNum(trackId) && database.replacements[trackId])));
             }
             const name = meta.tracks[trackId]?.title || header?.firstChild?.textContent || currentName || 'Трек №' + trackId;
             if (header || currentLink || roots.includes(document)) presentTrackAction(trackId, header?.closest('h1') || currentLink, name);
