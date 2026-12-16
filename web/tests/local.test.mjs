@@ -4,6 +4,7 @@ import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { chromium } from 'playwright-core';
+import { testNativeControls } from './timeline.mjs';
 
 const music = 'https://music.yandex.ru';
 const api = 'https://api.music.yandex.ru';
@@ -13,6 +14,9 @@ const id2 = '70123457';
 const asset = raw + '/fcensor-data/FkCensorData_01/refs/heads/main/tracks/' + id;
 const lyric = raw + '/fcensor-data/FkCensorData/refs/heads/main/lyrics/test.lrc';
 const yandex = 'https://media.example.net/original';
+const waveStream = 'https://media.example.net/wave?sig=example';
+const previousStream = 'https://media.example.net/previous';
+const previousId = '70123458';
 const fixtureVersion = 'a'.repeat(64);
 
 const sound = await readFile(new URL('./silence.mp3', import.meta.url));
@@ -62,20 +66,32 @@ test('Собранные скрипты с локальным API Chrome', async
         const base = 'https://raw.githubusercontent.com/fcensor-data/FkCensorData/main/covers/';
         for (let i=1;i<=101;i++) db.data.meta.albums[1000+i]={coverUri:base+i+'.jpg'};
         const css = await readFile('dist/artist-albums.css','utf8');
-        const scripts = await Promise.all(['main.js','content.js'].map(name=>readFile('dist/'+name,'utf8')));
+        const scripts = await Promise.all(['main.js','content.js','report.js'].map(name=>readFile('dist/'+name,'utf8')));
         await context.addInitScript({content: `
             window.chrome = window.chrome || {};
             const fixture = ${JSON.stringify(db)};
             const listeners = [];
-            chrome.storage = { onChanged: {addListener: fn=>listeners.push(fn)} };
+            const reports = {};
+            window.sentReports = [];
+            chrome.storage = {
+                onChanged: { addListener: fn => listeners.push(fn) },
+                local: { get: async keys => keys === 'database'
+                    ? { database: fixture } : { 'setting:enabled': options.enabled, reports } },
+            };
             let options = {enabled:true,followAudio:true,downloadTimeout:10};
             window.updateSettings = values => {Object.assign(options, values); listeners.forEach(fn=>fn({'setting:enabled':{}},'local'));};
-            chrome.runtime = { id:'test', sendMessage: async msg=>({ok:true,data:{...options,revision:fixture.revision,data:fixture.data}}) };
+            chrome.runtime = { id: 'test', sendMessage: async msg => {
+                if (msg.type !== 'report') return { ok: true, data: { ...options, revision: fixture.revision, data: fixture.data } };
+                window.sentReports.push(msg);
+                const key = (msg.wrong ? 'track-wrong' : msg.kind) + '_' + msg.id;
+                reports[key] = msg.wrong ? fixture.data.replacements[msg.id].url : '';
+                return { ok: true, data: true };
+            } };
             ${scripts.join('\n;')}
         `});
         await context.route(music + '/**', async (route) => route.fulfill({
             contentType: 'text/html; charset=utf-8',
-            headers: { 'content-security-policy': "default-src 'self'; style-src 'unsafe-inline'; connect-src https://api.music.yandex.ru https://raw.githubusercontent.com blob:; media-src blob:; img-src 'self' blob: data:" },
+            headers: { 'content-security-policy': "default-src 'self'; style-src 'unsafe-inline'; connect-src https://api.music.yandex.ru https://raw.githubusercontent.com blob:; media-src blob: https://media.example.net; img-src 'self' blob: data:" },
             body: '<!doctype html><style>'+css+'</style><h1><span class="PageHeaderTitle_title__test">Трек Яндекса</span></h1><div class="PlayerBarDesktopWithBackgroundProgressBar_root__test CommonLayout_playerBar__test"><a class="Meta_albumLink__bar" aria-label="Трек Трек Яндекса" href="/album/420/track/' + id + '"><span class="Meta_title__test">Трек Яндекса</span></a><button type="button" disabled aria-label="Включить текстомузыку">T</button></div><a class="Meta_albumLink__gASh6" href="/album/420/track/' + id2 + '"><span>Второй трек</span></a><audio id="site-audio"></audio><div class="CommonTrack_root__test"><a href="/album/421/track/' + ownId + '">Свой трек базы</a><button type="button" aria-label="Воспроизведение">▶</button></div><div class="ArtistPage_content__test"><section data-test-id="ARTIST_ALBUMS"><a href="/album/420">Релиз Яндекса</a></section></div>',
         }));
         await context.route(api + '/**', async (route) => {
@@ -94,9 +110,15 @@ test('Собранные скрипты с локальным API Chrome', async
                 : url.pathname === '/artists/91/skeletons/artist_web' ? { blocks: [{ type: 'FAMILIAR_YOU_AND_ARTIST_PICK', data: {} }] }
                 : null;
             if (special) return route.fulfill({ headers, json: special });
+            if (version === 'wave-batch') return route.fulfill({ headers, json: { downloadInfos: [
+                { ...file, trackId: id2, urls: [yandex + '-other'], transport: 'encraw' },
+                { ...file, trackId: id, urls: [waveStream], transport: 'encraw' },
+            ] } });
             const body = url.pathname.endsWith('/batch') ? { downloadInfos: [file, { ...file, trackId: id2 }] }
-                : url.pathname === '/get-file-info' ? { downloadInfo: version === 'protected' ? {
+                : version === 'raw-previous' ? { downloadInfo: { ...file, trackId: previousId, urls: [previousStream] } }
+                : url.pathname === '/get-file-info' ? { downloadInfo: ['protected', 'wave', 'previous'].includes(version) ? {
                     ...file, trackId: url.searchParams.get('trackId'), key: 'fixture-key', transport: 'encraw',
+                    urls: [version === 'wave' ? waveStream : version === 'previous' ? previousStream : yandex],
                 } : file }
                 : url.pathname === '/resources/v2/file-info' ? file
                 : url.pathname.endsWith('/lyrics') ? { result: { downloadUrl: yandex, lyricId: 10 } }
@@ -110,6 +132,8 @@ test('Собранные скрипты с локальным API Chrome', async
         await context.route(lyric, (route) => route.fulfill({
             headers: { 'access-control-allow-origin': '*' }, contentType: 'text/plain', body: '[ar: Test]\n[00:00.01]Строка',
         }));
+        await context.route('https://media.example.net/wave?**', (route) => route.fulfill({ body: sound, contentType: 'audio/mpeg' }));
+        await context.route(previousStream, (route) => route.fulfill({ body: sound, contentType: 'audio/mpeg' }));
         const a = await context.newPage();
         const b = await context.newPage();
         await Promise.all([a, b].map((page) => page.goto(music + '/album/420/track/' + id)));
@@ -127,6 +151,197 @@ test('Собранные скрипты с локальным API Chrome', async
             const response = await fetch(new Request(url, { headers, credentials: 'include' }));
             return response.clone().json();
         }, { url: api + path, auth });
+        await testNativeControls({ context, music, asset, id, yandex, get });
+        // Меню с закреплением доступно ещё до playing. У кнопки перехода нет href.
+        await a.goto(music + '/home');
+        await a.evaluate(trackId => {
+            const wave = document.createElement('section');
+            wave.className = 'VibePlayerBar_root__test';
+            wave.innerHTML = '<div data-test-id="VIBE_PLAYERBAR_TRACK_NAME">Текущий трек</div>'
+                + '<button id="wave-menu-button" aria-controls="wave-popup">Ещё</button>';
+            const popup = document.createElement('div');
+            popup.id = 'wave-popup';
+            popup.setAttribute('role', 'menu');
+            popup.setAttribute('aria-labelledby', 'wave-menu-button');
+            const list = document.createElement('div');
+            list.dataset.testId = 'VIBE_CONTEXT_MENU';
+            list.innerHTML = '<div><button data-test-id="VIBE_CONTEXT_MENU_PIN_ITEM">Закрепить Мою волну</button></div>'
+                + '<button>Поделиться</button><button data-test-id="TRACK_CONTEXT_MENU_NAVIGATE_TO_TRACK">'
+                + '<svg width="16" height="16"></svg>Перейти к треку</button><button>Перейти к альбому</button>';
+            list.__reactProps$fixture = { children: [[[], [
+                { key: 'navigate-to-album', props: { albumId: '420' } },
+                { key: 'navigate-to-track', props: { trackId: Number(trackId) } },
+            ]]] };
+            popup.append(list);
+            document.body.append(wave, popup);
+        }, previousId);
+        const pinnedMenu = a.locator('#wave-popup');
+        const pinnedReport = pinnedMenu.getByRole('menuitem', { name: 'Сообщить о цензуре', exact: true });
+        await pinnedReport.waitFor();
+        assert.equal(await pinnedReport.getAttribute('data-fkc-wave-report'), previousId);
+        assert.equal(await pinnedReport.evaluate(item => item.nextElementSibling.textContent), 'Перейти к треку');
+        await pinnedReport.click();
+        await a.locator('.fkc-dialog textarea').fill('До запуска трека');
+        await a.locator('.fkc-dialog').getByRole('button', { name: 'Отправить' }).click();
+        const firstReport = await a.evaluate(() => window.sentReports[0]);
+        assert.equal(firstReport.id, previousId);
+        assert.equal(firstReport.title, 'Текущий трек');
+        // Отдельное всплывающее меню может не иметь контейнера с data-test-id.
+        await pinnedMenu.evaluate((menu, trackId) => {
+            const list = menu.firstElementChild;
+            list.removeAttribute('data-test-id');
+            list.querySelector('[data-test-id="VIBE_CONTEXT_MENU_PIN_ITEM"]').removeAttribute('data-test-id');
+            menu.removeAttribute('aria-labelledby');
+            delete list.__reactProps$fixture;
+            const link = document.createElement('a');
+            link.href = '/album/420/track/' + trackId;
+            link.textContent = 'Перейти к треку';
+            list.querySelector('[data-test-id="TRACK_CONTEXT_MENU_NAVIGATE_TO_TRACK"]').replaceWith(link);
+        }, id);
+        await pinnedMenu.getByRole('menuitem', { name: 'В замене цензура' }).waitFor();
+        assert.equal(await pinnedMenu.locator('[data-fkc-wave-report]').count(), 1);
+        assert.equal(await pinnedMenu.locator('[data-fkc-wave-report]').getAttribute('data-fkc-wave-report'), id);
+        await pinnedMenu.evaluate(menu => {
+            menu.querySelector('a').removeAttribute('href');
+            menu.setAttribute('aria-labelledby', 'wave-menu-button');
+            menu.querySelector('button').remove();
+            menu.querySelector('a').replaceWith(Object.assign(document.createElement('button'), { textContent: 'Перейти к треку' }));
+        });
+        await pinnedReport.click();
+        await a.locator('.fkc-toast').filter({ hasText: 'Не удалось определить трек' }).waitFor();
+        assert.equal(await a.locator('.fkc-dialog').count(), 0);
+        assert.equal(await a.evaluate(() => window.sentReports.length), 1);
+        // Полноэкранная «Моя волна»: название без ссылки, параметры CDN и два аудиоэлемента.
+        await a.goto(music + '/home');
+        await a.evaluate(() => {
+            document.querySelector('[class*="PlayerBarDesktop"]').remove();
+            const wave = document.createElement('section');
+            wave.dataset.testId = 'VIBE_PLAYERBAR';
+            const title = document.createElement('div');
+            title.dataset.testId = 'VIBE_PLAYERBAR_TRACK_NAME';
+            const text = document.createElement('span');
+            text.className = 'VibePlayerbarTrackName_trackNameText__test';
+            text.textContent = 'Предыдущий трек';
+            title.append(text);
+            wave.append(title);
+            const more = document.createElement('button');
+            more.dataset.testId = 'VIBE_CONTEXT_MENU_BUTTON';
+            more.textContent = 'Ещё';
+            more.addEventListener('click', () => {
+                const old = document.querySelector('[data-test-id="VIBE_CONTEXT_MENU"]');
+                if (old) { old.parentElement.remove(); return; }
+                const popup = document.createElement('div');
+                popup.setAttribute('role', 'menu');
+                const list = document.createElement('div');
+                list.dataset.testId = 'VIBE_CONTEXT_MENU';
+                const item = document.createElement('button');
+                item.setAttribute('role', 'menuitem');
+                item.dataset.testId = 'TRACK_CONTEXT_MENU_NAVIGATE_TO_TRACK';
+                item.textContent = 'Перейти к треку';
+                list.append(item);
+                popup.append(list);
+                document.body.append(popup);
+            });
+            wave.append(more);
+            document.body.append(wave);
+            const next = document.createElement('audio');
+            next.id = 'wave-next';
+            document.body.append(next);
+            navigator.mediaSession.metadata = new MediaMetadata({ title: 'Предыдущий трек' });
+        });
+        await get(a, '/get-file-info?trackId=' + previousId + '&mode=raw-previous');
+        await a.locator('#site-audio').evaluate(audio => { audio.loop = true; });
+        const playStream = (selector, src) => a.locator(selector).evaluate(async (audio, source) => {
+            audio.src = source;
+            await audio.play();
+        }, src);
+        await playStream('#site-audio', previousStream);
+        const waveBadge = a.locator('[data-test-id="VIBE_PLAYERBAR_TRACK_NAME"] + [data-fkc-web-badge]');
+        assert.equal(await waveBadge.count(), 0);
+
+        const more = a.locator('[data-test-id="VIBE_CONTEXT_MENU_BUTTON"]');
+        const waveMenu = a.locator('[data-test-id="VIBE_CONTEXT_MENU"]');
+        await more.click();
+        const reportItem = waveMenu.getByRole('menuitem', { name: 'Сообщить о цензуре', exact: true });
+        await reportItem.waitFor();
+        await reportItem.evaluate(button => button.click());
+        assert.equal(await a.locator('.fkc-dialog').count(), 0);
+        await reportItem.click();
+        const reportDialog = a.locator('.fkc-dialog');
+        await reportDialog.locator('textarea').fill('Проверка меню «Моей волны»');
+        await reportDialog.getByRole('button', { name: 'Отправить' }).click();
+        const sent = await a.evaluate(() => window.sentReports);
+        assert.equal(sent.length, 1);
+        assert.equal(sent[0].id, previousId);
+        assert.equal(sent[0].wrong, false);
+        assert.equal(sent[0].comment, 'Проверка меню «Моей волны»');
+        await waveMenu.getByRole('menuitem', { name: 'Уже отправлено' }).waitFor();
+        assert.equal(await waveMenu.getByRole('menuitem', { name: 'Уже отправлено' }).isDisabled(), true);
+
+        const download = a.waitForResponse(asset);
+        const waveBatch = await get(a, '/get-file-info/batch?trackIds=' + id + ',' + id2 + '&mode=wave-batch');
+        assert.equal(waveBatch.downloadInfos[1].urls[0], waveStream);
+        const preload = await download;
+        assert.equal(await preload.finished(), null);
+        assert.equal(await a.locator('#site-audio').evaluate(audio => audio.currentSrc), previousStream);
+        assert.equal(await a.locator('[data-fkc-follow-audio]').count(), 0);
+
+        // Яндекс добавляет параметры к ответу file-info и запускает следующий элемент до остановки старого.
+        let repeatDownloads = 0;
+        await a.route(asset, route => { repeatDownloads++; return route.abort(); });
+        await playStream('#wave-next', waveStream + '&container=mp4&codec=flac&vsid=session&source_index=0#t=0');
+        await a.evaluate(() => {
+            document.querySelector('[data-test-id="VIBE_PLAYERBAR_TRACK_NAME"] span').textContent = 'Трек Яндекса';
+            document.querySelector('#site-audio').pause();
+        });
+        await a.waitForFunction(() => {
+            const site = document.querySelector('#wave-next');
+            const alt = document.querySelector('[data-fkc-follow-audio]');
+            return alt && !alt.paused && Object.hasOwn(site, 'muted');
+        }, null, { timeout: 2500 });
+        await waveBadge.waitFor({ timeout: 1500 });
+        assert.equal(await waveBadge.count(), 1);
+        // Уже открытое меню обновляет цель и предлагает жалобу на версию из базы.
+        const wrongItem = waveMenu.getByRole('menuitem', { name: 'В замене цензура' });
+        await wrongItem.click();
+        await reportDialog.getByRole('button', { name: 'Отмена' }).click();
+        assert.equal(await a.evaluate(() => window.sentReports.length), 1);
+        await more.click();
+
+        assert.equal(repeatDownloads, 0);
+        await a.unroute(asset);
+        await playStream('#wave-next', previousStream);
+        await waveBadge.waitFor({ state: 'detached', timeout: 1500 });
+        // При резервной подмене из ссылки нижней панели исходный blob URL неизвестен.
+        await a.evaluate(async ({ bytes, trackId }) => {
+            const wave = document.querySelector('[data-test-id="VIBE_PLAYERBAR"]');
+            const title = wave.querySelector('[data-test-id="VIBE_PLAYERBAR_TRACK_NAME"]');
+            title.removeAttribute('data-test-id');
+            title.className = 'VibePlayerbarTimecodeContent_trackName__test';
+            // Значок внутри заголовка мог быть обрезан маской бегущей строки.
+            title.style.maskImage = 'linear-gradient(black, transparent)';
+            const bar = document.createElement('div');
+            bar.className = 'CommonLayout_playerBar__test';
+            const link = document.createElement('a');
+            link.href = '/album/420/track/' + trackId;
+            link.textContent = 'Трек Яндекса';
+            bar.append(link);
+            document.body.append(bar);
+            navigator.mediaSession.metadata = new MediaMetadata({ title: 'Трек Яндекса' });
+            const audio = document.querySelector('#wave-next');
+            audio.src = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'audio/mpeg' }));
+            await audio.play();
+        }, { bytes: Array.from(sound), trackId: id });
+        await a.waitForFunction(() => Object.hasOwn(document.querySelector('#wave-next'), 'muted'), null, { timeout: 2500 });
+        const visibleWaveBadge = a.locator('[class*="VibePlayerbarTimecodeContent_trackName__"] + [data-fkc-web-badge]');
+        await visibleWaveBadge.waitFor({ state: 'visible', timeout: 1800 });
+        assert.equal(await visibleWaveBadge.getAttribute('aria-label'), 'Есть запись в базе F_ckCensor');
+        await a.evaluate(() => updateSettings({ enabled: false }));
+        await visibleWaveBadge.waitFor({ state: 'detached', timeout: 1800 });
+
+        await a.goto(music + '/album/420/track/' + id);
+        await a.getByRole('heading', { name: /Оригинальный трек/ }).waitFor();
+
         const single = '/get-file-info?trackId=' + id;
         assert.match((await get(a, single)).downloadInfo.urls[0], /^blob:/);
         assert.match((await get(b, '/resources/v2/file-info?trackId=' + id)).urls[0], /^blob:/);
@@ -236,12 +451,13 @@ await a.getByRole('button', { name: 'Закрыть плеер F_ckCensor' }).cl
         assert.equal(await a.locator('#site-audio').evaluate((media) => media.muted || Object.hasOwn(media, 'muted')), false);
         // Короткая длительность фикстуры считается превью: плеер расширения её не перехватывает.
         assert.equal(await a.locator('[data-fkc-player]').count(), 0);
-        // Полный трек Яндекса другой длины: версию из базы целиком играет плеер расширения, Яндекс на паузе.
-        await startSite('Оригинальный трек', 17);
-        await a.locator('[data-fkc-player] audio').waitFor({ state: 'attached', timeout: 8000 });
-        await a.waitForFunction(() => document.querySelector('#site-audio').paused && document.querySelector('[data-fkc-player] audio')?.currentTime > 0);
-        // После окончания версии из базы управление возвращается штатному плееру.
-        await a.locator('[data-fkc-player]').waitFor({ state: 'detached', timeout: 10000 });
+        // Отличающаяся длительность и одна ссылка без подтверждения трека недостаточны.
+        await startSite('', 17);
+        await a.waitForFunction(() => window.fkcAttempted > 0, null, { timeout: 3000 });
+        await a.locator('[data-fkc-follow-audio]').waitFor({ state: 'detached', timeout: 5000 });
+        assert.equal(await a.locator('[data-fkc-player]').count(), 0);
+        const site = a.locator('#site-audio');
+        assert.deepEqual(await site.evaluate((media) => [media.paused, media.muted, Object.hasOwn(media, 'muted')]), [false, false, false]);
         await startSite('Оригинальный трек');
         await a.waitForFunction(() => {
             const alt = document.querySelector('[data-fkc-follow-audio]');
