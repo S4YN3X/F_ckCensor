@@ -54,22 +54,10 @@ function defaultQueue(id) {
     return tracks.includes(id) ? tracks : [id];
 }
 
-// Трек из очереди Яндекса: после него управление возвращается штатному плееру.
-function handBack(offset) {
-    const site = siteMedia?.deref();
-    closeSeparatePlayer();
-    const bar = document.querySelector('[class*="CommonLayout_playerBar"]:not([data-fkc-bar])');
-    const label = offset < 0 ? 'Предыдущая' : 'Следующая';
-    const button = bar && Array.from(bar.querySelectorAll('button')).find((item) => item.getAttribute('aria-label')?.startsWith(label));
-    if (offset < 0 && site) site.currentTime = 0;
-    button?.click();
-}
-
 function step(offset) {
     const player = separatePlayer;
     if (!player) return;
     if (offset < 0 && player.audio.currentTime > 3) { player.audio.currentTime = 0; return; }
-    if (player.handBack) { handBack(offset); return; }
     const next = player.queue[player.queue.indexOf(player.id) + offset];
     if (next) void playSeparate(next, trackName(next), player.queue);
 }
@@ -212,7 +200,7 @@ function barPlayer(native, audio) {
         root,
         loading: (busy) => { if (play) play.disabled = busy; },
         cleanup: () => site?.removeEventListener('volumechange', copyVolume),
-        show(id, label, info = {}) {
+        show(id, label) {
             const meta = getMeta().tracks[id] ?? {};
             const albumId = getMeta().trackAlbums[id];
             const album = albumMeta(albumId) ?? {};
@@ -233,21 +221,18 @@ function barPlayer(native, audio) {
             }
             const link = title.querySelector('a');
             const name = title.querySelector('[class*="Meta_title__"]') ?? link ?? title;
-            // Трек есть у Яндекса: название, исполнители и обложка берутся из штатной панели.
-            name.textContent = info.title || label;
+            name.textContent = label;
             // Приписка версии и метка 18+ относились к треку, с которого скопирована панель.
             if (link && name !== link) link.replaceChildren(name);
             if (link && link.parentElement !== title) link.parentElement.replaceChildren(link);
             for (const extra of title.querySelectorAll('[class*="Meta_version"], [class*="Meta_explicitMarkContainer"]')) extra.remove();
-            const href = info.href ?? (albumId ? '/album/' + albumId : null);
+            const href = albumId ? '/album/' + albumId : null;
             if (href) link?.setAttribute('href', href); else link?.removeAttribute('href');
-            link?.setAttribute('aria-label', 'Трек ' + (info.title || label));
+            link?.setAttribute('aria-label', 'Трек ' + label);
             const artists = find('[class*="Meta_artists"]');
             if (artists) {
-                // Исполнители — ссылками, как в штатной панели: из неё же или из записи базы.
-                const list = info.artistLinks?.length ? info.artistLinks
-                    : (meta.artists ?? album.artists ?? []).filter((artist) => artist?.name)
-                        .map((artist) => ({ name: artist.name, href: isNum(String(artist.id)) ? '/artist/' + artist.id : null }));
+                const list = (meta.artists ?? album.artists ?? []).filter((artist) => artist?.name)
+                    .map((artist) => ({ name: artist.name, href: isNum(String(artist.id)) ? '/artist/' + artist.id : null }));
                 const sample = artists.querySelector('a');
                 const parts = [];
                 list.forEach((artist, index) => {
@@ -260,7 +245,6 @@ function barPlayer(native, audio) {
                     if (label) { label.textContent = artist.name; anchor.append(label); } else anchor.textContent = artist.name;
                     parts.push(anchor);
                 });
-                if (!list.length && info.artists) parts.push(info.artists);
                 artists.replaceChildren(...parts);
             }
             const image = find('img[class*="_cover"]');
@@ -269,8 +253,7 @@ function barPlayer(native, audio) {
                 image.removeAttribute('src');
                 image.style.visibility = 'hidden';
                 image.onload = () => { image.style.visibility = ''; };
-                if (info.cover) image.src = info.cover;
-                else void blobCover(meta.coverUri ?? album.coverUri)?.then((url) => { if (url && separatePlayer?.id === id) image.src = url; });
+                void blobCover(meta.coverUri ?? album.coverUri)?.then((url) => { if (url && separatePlayer?.id === id) image.src = url; });
             }
             for (const button of [previous, next]) if (button) button.disabled = false;
             if (text) text.disabled = !lyricsOf(id);
@@ -358,10 +341,10 @@ function createSeparatePlayer() {
     return player;
 }
 
-async function playSeparate(id, label, queue, options = {}) {
+async function playSeparate(id, label, queue) {
     const original = readyToPatch() && asset(database.replacements[id]?.url, 'audio');
     if (!original) return;
-    if (options.handBack) follower.halt(); else follower.stop();
+    follower.stop();
     pauseSite();
     if (separatePlayer && !separatePlayer.root.isConnected) closeSeparatePlayer();
     const player = separatePlayer ??= createSeparatePlayer();
@@ -370,12 +353,11 @@ async function playSeparate(id, label, queue, options = {}) {
     player.retry?.remove();
     player.loading(true);
     player.id = id;
-    player.handBack = options.handBack === true;
-    player.queue = player.handBack ? [id] : queue?.includes(id) && queue.length > 1 ? queue : defaultQueue(id);
+    player.queue = queue?.includes(id) && queue.length > 1 ? queue : defaultQueue(id);
     player.audio.pause();
     player.audio.removeAttribute('src');
     player.audio.load();
-    player.show(id, label, options.info);
+    player.show(id, label);
     player.status('Загружаем файл из базы F_ckCensor');
     if (lyricsPanel) { closeLyrics(); void openLyrics(); }
     const url = await playbackUrl(id, original, revision, controller.signal);
@@ -385,13 +367,12 @@ async function playSeparate(id, label, queue, options = {}) {
         const retry = player.retry = document.createElement('button');
         retry.type = 'button';
         retry.textContent = 'Повторить загрузку';
-        retry.addEventListener('click', () => void playSeparate(id, label, queue, options), { once: true, signal: controller.signal });
+        retry.addEventListener('click', () => void playSeparate(id, label, queue), { once: true, signal: controller.signal });
         player.root.append(retry);
         return;
     }
     player.loading(false);
     player.audio.src = url;
-    if (player.handBack) notify('replacement');
     try { await nativePlay.call(player.audio); }
     catch {
         if (!controller.signal.aborted && !player.audio.error && separatePlayer === player) player.status('Нажмите воспроизведение');
