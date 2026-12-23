@@ -54,37 +54,6 @@ func TestDirFromWrapper(t *testing.T) {
 	}
 }
 
-func TestApplyPrivilegedASARValidationAndCopy(t *testing.T) {
-	dstDir := t.TempDir()
-	dst := filepath.Join(dstDir, "app.asar")
-
-	tmp, err := os.CreateTemp("", "fkc-test-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	_, _ = tmp.WriteString("patched-asar")
-	tmp.Close()
-
-	// Отклоняем целевой файл без суффикса .asar / .asar.bak
-	if err := ApplyPrivilegedASAR([]string{tmpPath, filepath.Join(dstDir, "passwd")}); err == nil {
-		t.Fatal("должны отклонять запись не-.asar файлов")
-	}
-	// Отклоняем исходник вне os.TempDir()
-	if err := ApplyPrivilegedASAR([]string{"/etc/hosts", dst}); err == nil {
-		t.Fatal("должны отклонять исходный файл вне TempDir")
-	}
-	// Валидная копия
-	if err := ApplyPrivilegedASAR([]string{tmpPath, dst}); err != nil {
-		t.Fatalf("ApplyPrivilegedASAR: %v", err)
-	}
-	got, err := os.ReadFile(dst)
-	if err != nil || string(got) != "patched-asar" {
-		t.Fatalf("содержимое dst = %q, err = %v", got, err)
-	}
-}
-
 func TestWriteFilesDirectUserWritable(t *testing.T) {
 	dir := t.TempDir()
 	bak := filepath.Join(dir, "app.asar.bak")

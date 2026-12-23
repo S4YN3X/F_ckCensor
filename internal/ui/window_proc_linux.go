@@ -16,6 +16,7 @@ extern void fkcGoDrainIdle(void);
 
 static GtkWidget *g_window = NULL;
 static WebKitWebView *g_webview = NULL;
+static const gchar *fkcUIURI = "fkc-ui://app/index.html";
 
 static void fkcOnDestroy(GtkWidget *w, gpointer data) {
 	(void)w;
@@ -28,9 +29,38 @@ static gboolean fkcOnContextMenu(WebKitWebView *wv, WebKitContextMenu *menu, Gdk
 	return TRUE;
 }
 
+static gboolean fkcDecidePolicy(WebKitWebView *wv, WebKitPolicyDecision *decision, WebKitPolicyDecisionType type, gpointer data) {
+	(void)wv;
+	(void)data;
+	if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) return FALSE;
+	if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
+		WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(
+			WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+		WebKitURIRequest *request = webkit_navigation_action_get_request(action);
+		if (g_strcmp0(webkit_uri_request_get_uri(request), fkcUIURI) == 0) return FALSE;
+	}
+	webkit_policy_decision_ignore(decision);
+	return TRUE;
+}
+
+static void fkcServeUI(WebKitURISchemeRequest *request, gpointer data) {
+	if (g_strcmp0(webkit_uri_scheme_request_get_uri(request), fkcUIURI) != 0 ||
+	    webkit_uri_scheme_request_get_web_view(request) != g_webview) {
+		GError *err = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "Unknown UI resource");
+		webkit_uri_scheme_request_finish_error(request, err);
+		g_error_free(err);
+		return;
+	}
+	const gchar *html = data;
+	GInputStream *stream = g_memory_input_stream_new_from_data(html, -1, NULL);
+	webkit_uri_scheme_request_finish(request, stream, -1, "text/html");
+	g_object_unref(stream);
+}
+
 static void fkcOnMessage(WebKitUserContentManager *ucm, WebKitJavascriptResult *res, gpointer data) {
 	(void)ucm;
 	(void)data;
+	if (!g_webview || g_strcmp0(webkit_web_view_get_uri(g_webview), fkcUIURI) != 0) return;
 	JSCValue *val = webkit_javascript_result_get_js_value(res);
 	if (val && jsc_value_is_string(val)) {
 		char *s = jsc_value_to_string(val);
@@ -95,6 +125,7 @@ static int fkcInitWindow(const char *title, const char *initJS, const void *icon
 	GtkWidget *wv = webkit_web_view_new_with_user_content_manager(ucm);
 	g_webview = WEBKIT_WEB_VIEW(wv);
 	g_signal_connect(wv, "context-menu", G_CALLBACK(fkcOnContextMenu), NULL);
+	g_signal_connect(wv, "decide-policy", G_CALLBACK(fkcDecidePolicy), NULL);
 
 	gtk_container_add(GTK_CONTAINER(g_window), wv);
 	return 1;
@@ -112,7 +143,9 @@ static void fkcInitSize(int w, int h, int minW, int minH) {
 
 static void fkcLoadHTML(const char *html) {
 	if (!g_webview) return;
-	webkit_web_view_load_html(g_webview, html, "http://127.0.0.1/");
+	WebKitWebContext *context = webkit_web_view_get_context(g_webview);
+	webkit_web_context_register_uri_scheme(context, "fkc-ui", fkcServeUI, g_strdup(html), g_free);
+	webkit_web_view_load_uri(g_webview, fkcUIURI);
 }
 
 static void fkcShowAndRun(void) {
@@ -398,7 +431,8 @@ func RunWindowProcess(args []string) {
 	// окно всё ещё помещалось в колонку тайлингового WM; дефолтный размер масштабируем.
 	C.fkcInitSize(C.int(px(width)), C.int(px(height)), C.int(minWidth), C.int(minHeight))
 
-	cHTML := C.CString(assets.UIPage())
+	const uiPolicy = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https: data:; font-src data:; base-uri 'none'; form-action 'none'">`
+	cHTML := C.CString(strings.Replace(assets.UIPage(), "<head>", "<head>"+uiPolicy, 1))
 	C.fkcLoadHTML(cHTML)
 	C.free(unsafe.Pointer(cHTML))
 

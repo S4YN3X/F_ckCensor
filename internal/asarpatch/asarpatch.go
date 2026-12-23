@@ -436,8 +436,7 @@ func Patch(asarPath, exePath, injectScript string) error {
 	return PatchWith(asarPath, exePath, injectScript, nil)
 }
 
-// PatchWith — как Patch, но с заданной функцией записи файлов (на Linux используется,
-// чтобы при отсутствии прав на системную папку записать asar и бэкап через pkexec за один запрос).
+// PatchWith — как Patch, но с заданной функцией записи файлов.
 func PatchWith(asarPath, exePath, injectScript string, writeFn WriteFilesFunc) error {
 	if writeFn == nil {
 		writeFn = defaultWriteFiles

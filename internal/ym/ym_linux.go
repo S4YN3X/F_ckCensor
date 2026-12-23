@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -355,162 +354,24 @@ type WritePatchFile struct {
 	Data []byte
 }
 
-// WriteFiles записывает файлы патча напрямую, а если папка принадлежит root (например /opt/yandex-music) —
-// сохраняет данные во временные файлы и переносит их одним вызовом pkexec.
+// WriteFiles записывает файлы патча с правами текущего пользователя.
 func WriteFiles(files []WritePatchFile) error {
-	if len(files) == 0 {
-		return nil
-	}
-	// Пробуем обычную запись: пользовательские папки и распакованный AppImage не требуют прав root
-	var permErr error
-	for i, f := range files {
-		err := os.WriteFile(f.Path, f.Data, 0o644)
-		if err == nil {
-			continue
-		}
-		if i == 0 && errors.Is(err, os.ErrPermission) {
-			permErr = err
-			break
-		}
-		return err
-	}
-	if permErr == nil {
-		return nil
-	}
-	return writeFilesViaPkexec(files, permErr)
-}
-
-func writeFilesViaPkexec(files []WritePatchFile, origErr error) error {
-	pkexec, err := exec.LookPath("pkexec")
-	if err != nil {
-		return fmt.Errorf("нет прав на изменение файлов клиента (и не найден pkexec): %w", origErr)
-	}
-	self, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	if resolved, err := filepath.EvalSymlinks(self); err == nil {
-		self = resolved
-	}
-
-	args := []string{self, "--apply-asar"}
-	var temps []string
-	defer func() {
-		for _, t := range temps {
-			_ = os.Remove(t)
-		}
-	}()
 	for _, f := range files {
-		tmp, err := os.CreateTemp("", "fkc-asar-*")
-		if err != nil {
-			return err
-		}
-		temps = append(temps, tmp.Name())
-		if _, err := tmp.Write(f.Data); err != nil {
-			tmp.Close()
-			return err
-		}
-		if err := tmp.Close(); err != nil {
-			return err
-		}
-		args = append(args, tmp.Name(), f.Path)
-	}
-
-	out, err := exec.Command(pkexec, args...).CombinedOutput()
-	if err != nil {
-		var exitErr *exec.ExitError
-		// 126 — пользователь отменил окно ввода пароля Polkit; 127 — ошибка авторизации / нет агента
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 126 {
-			return ErrAuthDismissed
-		}
-		msg := strings.TrimSpace(string(out))
-		if msg != "" {
-			return fmt.Errorf("pkexec: %v (%s)", err, msg)
-		}
-		return fmt.Errorf("pkexec: %w", err)
-	}
-	return nil
-}
-
-// ApplyPrivilegedASAR вызывается под pkexec (флаг --apply-asar): атомарно копирует пары
-// <src-tmp> <dst-asar> на место. Проверяет, что src лежит во временной папке, а dst — файл .asar/.asar.bak.
-func ApplyPrivilegedASAR(args []string) error {
-	if len(args) < 2 || len(args)%2 != 0 || len(args) > 8 {
-		return errors.New("некорректные аргументы --apply-asar")
-	}
-	tmpRoot := filepath.Clean(os.TempDir()) + string(filepath.Separator)
-	for i := 0; i < len(args); i += 2 {
-		src, dst := args[i], args[i+1]
-		if !filepath.IsAbs(src) || filepath.Clean(src) != src || !strings.HasPrefix(src, tmpRoot) {
-			return fmt.Errorf("недопустимый исходный файл: %s", src)
-		}
-		if !filepath.IsAbs(dst) || filepath.Clean(dst) != dst {
-			return fmt.Errorf("недопустимый целевой путь: %s", dst)
-		}
-		if !strings.HasSuffix(dst, ".asar") && !strings.HasSuffix(dst, ".asar.bak") {
-			return fmt.Errorf("разрешена запись только .asar и .asar.bak: %s", dst)
-		}
-		if err := copyFileAtomic(src, dst, 0o644); err != nil {
+		if err := os.WriteFile(f.Path, f.Data, 0o644); err != nil {
 			return err
 		}
 	}
 	return nil
 }
-
-func copyFileAtomic(src, dst string, mode os.FileMode) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	tmp, err := os.CreateTemp(filepath.Dir(dst), ".fkc-tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	ok := false
-	defer func() {
-		if !ok {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := io.Copy(tmp, in); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(mode); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		return err
-	}
-	ok = true
-	return nil
-}
-
-// ErrAuthDismissed — пользователь закрыл системный запрос пароля Polkit.
-var ErrAuthDismissed = errors.New("запрос прав администратора отменён — патч не изменён")
 
 // Explain превращает системную ошибку доступа в понятную подсказку для Linux.
 func Explain(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, ErrAuthDismissed) {
-		return err
-	}
 	s := strings.ToLower(err.Error())
-	if errors.Is(err, os.ErrPermission) || strings.Contains(s, "permission denied") || strings.Contains(s, "no authentication agent") {
-		return fmt.Errorf("нет прав на изменение файлов Яндекс Музыки — убедитесь, что запущен агент Polkit (pkexec), либо выдайте пользователю права на папку resources (%w)", err)
+	if errors.Is(err, os.ErrPermission) || strings.Contains(s, "permission denied") {
+		return fmt.Errorf("нет прав на изменение файлов Яндекс Музыки — укажите в настройках копию клиента в своей папке (%w)", err)
 	}
 	return err
 }
