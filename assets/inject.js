@@ -2,8 +2,6 @@
 ;(function() {
     'use strict';
 
-    let apiHeaders = null;
-
     const S3_BASE = 'https://s3.spb.sprinthost.ru/s3-1030490/';
     // У одного каталога два адреса. Резерв используется при первом запуске, если S3 недоступен.
     const LISTS = [
@@ -359,7 +357,7 @@
             } else if (r.status !== 304) {
                 return null; // лимит API или сбой — возьмём по адресу ветки
             }
-        } catch (_) { return known ? 'https://raw.githubusercontent.com/' + g.owner + '/' + g.repo + '/' + known.sha + '/' + g.path : null; }
+        } catch (_) { return null; }
         const sha = listShas[list.url] && listShas[list.url].sha;
         return sha ? 'https://raw.githubusercontent.com/' + g.owner + '/' + g.repo + '/' + sha + '/' + g.path : null;
     }
@@ -388,6 +386,7 @@
         if (primary || !list.fallbackURL || catalogCache.has(list.url)) return primary;
         const fallbackURL = list.fallbackURL;
         const atHead = await listUrlAtHead({ url: fallbackURL });
+        if (atHead && !fresh && catalogCache.has(atHead)) return catalogCache.get(atHead).parsed;
         const fallback = await fetchCatalog(atHead || fallbackURL, fresh && !atHead);
         if (fallback) log(list.name + ': загружен резервный каталог GitHub');
         return fallback;
@@ -430,14 +429,8 @@
         let updated = false;
         LISTS.forEach((l, i) => {
             const p = results[i];
-            if (!p) return;
+            if (!p || p === loadedLists[l.name]) return;
             const count = Object.keys(p.replacements).length;
-            const prev = loadedLists[l.name];
-            // Пустой список вместо непустого почти наверняка значит смену формата — старый не трогаем
-            if (count === 0 && prev && Object.keys(prev.replacements).length > 0) {
-                log(l.name + ': не найдено ни одного трека, оставляю прошлый список');
-                return;
-            }
             loadedLists[l.name] = p;
             updated = true;
             log(l.name + ': треков', count, '· подмен метаданных', Object.keys(p.meta.tracks).length);
@@ -468,6 +461,7 @@
 (function() {
     if (window.__fkCensorInjected) return;
     window.__fkCensorInjected = true;
+    let apiHeaders = null;
 
     // Читаем список при каждом вызове: синхронизация обновляет только window.__fkCensorReplacements
     function getReplacementUrl(trackId) {
@@ -2185,28 +2179,45 @@
         }
     }
 
-    // Обновляем не чаще раза в 300 мс: клиент перерисовывает DOM постоянно (прогресс, анимации)
+    // В скрытом окне DOM не нужно обходить до его открытия.
     let badgeTimer = null;
     function scheduleBadges() {
-        if (badgeTimer) return;
+        if (badgeTimer || document.hidden) return;
         badgeTimer = setTimeout(() => {
             badgeTimer = null;
-            try { refreshBadges(); } catch (e) { console.error('[F_ckCensor] значки:', e && e.message); }
-        }, 300);
+            if (document.hidden) return;
+            try { refreshBadges(); injectUncensoredButton(); } catch (e) { console.error('[F_ckCensor] значки:', e && e.message); }
+        }, 500);
     }
+
+    function refreshMenus() {
+        try { injectTrackMenus(); injectAlbumMenus(); injectPlaylistMenus(); } catch (e) { console.error('[F_ckCensor] меню:', e && e.message); }
+    }
+
     window.__fkcBadgesRefresh = scheduleBadges;
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) return;
+        refreshMenus();
+        scheduleBadges();
+    });
 
     (function startBadges() {
         if (!document.body) return setTimeout(startBadges, 200);
+        const titleSelector = '[class*="Meta_titleContainer__"], [data-test-id="VIBE_PLAYERBAR_TRACK_NAME"], [class*="PageHeaderTitle_title__"]';
+        const affectsStructure = (node) => node.nodeType === 1 && !node.hasAttribute(BADGE_ATTR);
         new MutationObserver((mutations) => {
-            // Свои значки не перезапускают обход
-            // Пункт «Подменить трек» нужен сразу, пока меню открыто
-            if (mutations.some((mu) => mu.addedNodes.length)) {
-                try { injectTrackMenus(); injectAlbumMenus(); injectPlaylistMenus(); injectUncensoredButton(); } catch (e) { console.error('[F_ckCensor] меню:', e && e.message); }
-            }
-            if (mutations.every((mu) => [...mu.addedNodes, ...mu.removedNodes].every((n) => n.nodeType === 1 && n.hasAttribute && n.hasAttribute(BADGE_ATTR)) && mu.type === 'childList')) return;
-            scheduleBadges();
-        }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['href'] });
+            if (document.hidden) return;
+            // Меню нужно обработать сразу, пока оно открыто. Изменения таймера этого не требуют.
+            if (mutations.some((mu) => Array.from(mu.addedNodes).some(affectsStructure))) refreshMenus();
+            if (mutations.some((mu) => {
+                if (mu.type === 'attributes') return true;
+                const nodes = [...mu.addedNodes, ...mu.removedNodes];
+                if (nodes.some(affectsStructure)) return true;
+                const target = mu.type === 'characterData' ? mu.target.parentElement : mu.target;
+                return (mu.type === 'characterData' || nodes.some((n) => n.nodeType === 3)) &&
+                    target?.closest(titleSelector);
+            })) scheduleBadges();
+        }).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href'] });
         scheduleBadges();
     })();
 
@@ -4649,6 +4660,8 @@
         for (const wc of webContents.getAllWebContents()) {
             if (wc.isDestroyed()) continue;
             try {
+                const url = wc.getURL();
+                if (url && !url.startsWith('music-application:') && !/^https:\/\/music\.yandex\.[a-z.]+(?:[/:]|$)/i.test(url)) continue;
                 const r = await wc.executeJavaScript('window.__fkcTake ? window.__fkcTake() : null');
                 if (!r) continue;
                 events.push(...(r.events || []));

@@ -878,12 +878,18 @@ function initSpoilers(root) {
       const n = Math.max(12, Math.round((w * h) / 5));
       parts = Array.from({ length: n }, () => { const p = spawn(); p.life = Math.random(); return p; });
     }
+    let rafId = 0, lastDraw = 0;
+    function schedule() {
+      if (rafId || !sp.isConnected || sp.classList.contains('open') || document.hidden) return;
+      rafId = requestAnimationFrame(frame);
+    }
     function frame(t) {
-      const dt = Math.min(0.05, (t - last) / 1000);
-      last = t;
-      if (!sp.isConnected) return;
-      // невидимый спойлер (другая вкладка, открытый) не рисуем — экономим процессор
-      if (sp.offsetParent === null || sp.classList.contains('open')) { requestAnimationFrame(frame); return; }
+      rafId = 0;
+      if (!sp.isConnected || sp.classList.contains('open') || document.hidden) return;
+      if (sp.offsetParent === null) { setTimeout(schedule, 300); return; }
+      if (t - lastDraw < 40) { schedule(); return; }
+      const dt = Math.min(0.08, (t - last) / 1000);
+      last = lastDraw = t;
       const r = canvas.getBoundingClientRect();
       if (Math.abs(r.width - w) > 0.5 || Math.abs(r.height - h) > 0.5) resize();
       if (t - colorAt > 500) { color = getComputedStyle(sp.parentElement).color; colorAt = t; }
@@ -902,13 +908,15 @@ function initSpoilers(root) {
         ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
         ctx.fill();
       }
-      requestAnimationFrame(frame);
+      if (!still) schedule();
     }
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) { last = performance.now(); schedule(); } });
     sp.addEventListener('click', (e) => {
       e.stopPropagation();
       sp.classList.toggle('open');
+      if (!sp.classList.contains('open')) { last = performance.now(); schedule(); }
     });
-    requestAnimationFrame((t) => { resize(); last = t; frame(t); });
+    schedule();
   });
 }
 initSpoilers();
