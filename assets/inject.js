@@ -4,11 +4,11 @@
 
     let apiHeaders = null;
 
-    // Список замен в формате list_v2.json — один, в организации fcensor-data: в нём и свои замены,
-    // и всё из FckCensorData; звук разложен по репозиториям FkCensorData_NN (хранилища списка).
-    // Два списка программа сводила сама, и расхождения между ними давали ошибки
+    const S3_BASE = 'https://s3.spb.sprinthost.ru/s3-1030490/';
+    // У одного каталога два адреса. Резерв используется при первом запуске, если S3 недоступен.
     const LISTS = [
-        { name: 'FkCensorData', url: 'https://raw.githubusercontent.com/fcensor-data/FkCensorData/refs/heads/main/list_v2.json' },
+        { name: 'FkCensorData', url: S3_BASE + 'list_v2.json',
+          fallbackURL: 'https://raw.githubusercontent.com/fcensor-data/FkCensorData/refs/heads/main/list_v2.json' },
     ];
     const SYNC_MS  = 10 * 60 * 1000;
     const APP_SYNC_MS = 2000;        // обмен с программой F_ckCensor
@@ -53,6 +53,7 @@
     // В обычном клиенте модуля нет — блок ничего не делает.
     // Идею и первый вариант прислал makxis (issue #5).
     const PULSESYNC_ALLOWED_URLS = [
+        S3_BASE,
         'https://api.github.com/repos/fcensor-data/',
         'https://raw.githubusercontent.com/fcensor-data/',
         'https://pzomqvgckpgkshxhpite.supabase.co/rest/v1/',
@@ -308,21 +309,29 @@
 
     // Последний удачно загруженный вариант каждого списка: сбой одного не стирает его треки
     const loadedLists = {};
+    const catalogCache = new Map();
 
     // GET через сеть Electron: { status, body, etag }
     function netGet(url, headers) {
         return new Promise((resolve, reject) => {
             const req = require('electron').net.request({ url, cache: 'no-store' });
+            const timeout = setTimeout(() => {
+                reject(new Error('истекло время ожидания ответа'));
+                req.abort();
+            }, 15000);
+            const fail = (error) => { clearTimeout(timeout); reject(error); };
             for (const [k, v] of Object.entries(headers || {})) req.setHeader(k, v);
             const chunks = [];
             req.on('response', (res) => {
+                res.on('error', fail);
                 res.on('data', (c) => chunks.push(c));
                 res.on('end', () => {
+                    clearTimeout(timeout);
                     const et = res.headers.etag;
                     resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8'), etag: Array.isArray(et) ? et[0] : et });
                 });
             });
-            req.on('error', reject);
+            req.on('error', fail);
             req.end();
         });
     }
@@ -355,33 +364,33 @@
         return sha ? 'https://raw.githubusercontent.com/' + g.owner + '/' + g.repo + '/' + sha + '/' + g.path : null;
     }
 
-    // fresh — в обход кэша GitHub, если не вышло узнать последний коммит
+    async function fetchCatalog(url, fresh) {
+        const cached = catalogCache.get(url);
+        const requestURL = fresh ? url + (url.includes('?') ? '&' : '?') + 't=' + Date.now() : url;
+        try {
+            const response = await netGet(requestURL, cached?.etag ? { 'If-None-Match': cached.etag } : {});
+            if (response.status === 304 && cached) return cached.parsed;
+            if (response.status !== 200) throw new Error('HTTP ' + response.status);
+            const doc = JSON.parse(response.body);
+            if (!Array.isArray(doc.sources)) throw new Error('нет источников');
+            const parsed = parseListV2(doc);
+            if (!Object.keys(parsed.replacements).length) throw new Error('нет треков');
+            catalogCache.set(url, { etag: response.etag, parsed });
+            return parsed;
+        } catch (e) {
+            log('каталог ' + url + ': ' + e.message);
+            return null;
+        }
+    }
+
     async function fetchList(list, fresh) {
-        const atHead = await listUrlAtHead(list);
-        return new Promise((resolve) => {
-            try {
-                const url = atHead || (fresh ? list.url + (list.url.includes('?') ? '&' : '?') + 't=' + Date.now() : list.url);
-                const req = require('electron').net.request(url);
-                const chunks = [];
-                req.on('response', (res) => {
-                    res.on('data', (chunk) => { chunks.push(chunk); });
-                    res.on('end', () => {
-                        if (res.statusCode !== 200) {
-                            log(list.name + ': HTTP', res.statusCode);
-                            return resolve(null);
-                        }
-                        try {
-                            resolve(parseListV2(JSON.parse(Buffer.concat(chunks).toString('utf8'))));
-                        } catch(e) {
-                            log(list.name + ': parse error:', e.message);
-                            resolve(null);
-                        }
-                    });
-                });
-                req.on('error', (e) => { log(list.name + ': net error:', e.message); resolve(null); });
-                req.end();
-            } catch(e) { log(list.name + ': crash:', e.message); resolve(null); }
-        });
+        const primary = await fetchCatalog(list.url, fresh);
+        if (primary || !list.fallbackURL || catalogCache.has(list.url)) return primary;
+        const fallbackURL = list.fallbackURL;
+        const atHead = await listUrlAtHead({ url: fallbackURL });
+        const fallback = await fetchCatalog(atHead || fallbackURL, fresh && !atHead);
+        if (fallback) log(list.name + ': загружен резервный каталог GitHub');
+        return fallback;
     }
 
     // Объединение списков: при совпадении id побеждает список, который выше в LISTS;
@@ -431,8 +440,7 @@
             }
             loadedLists[l.name] = p;
             updated = true;
-            const at = listShas[l.url];
-            log(l.name + ': треков', count, '· подмен метаданных', Object.keys(p.meta.tracks).length, at ? '· коммит ' + at.sha.slice(0, 7) : '· по адресу ветки');
+            log(l.name + ': треков', count, '· подмен метаданных', Object.keys(p.meta.tracks).length);
         });
         if (!updated) return false;
 

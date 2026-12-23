@@ -11,3 +11,7 @@ FkCensor-*
 tools/
 supabase/
 admin/
+/ios/
+/dist/
+/personal/
+/.aws/
