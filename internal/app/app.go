@@ -22,7 +22,7 @@ import (
 const (
 	RepoURL = "https://github.com/S4YN3X/F_ckCensor"
 	// DonateURL — страница донатов (кнопка «поддержать» в «о программе»); пусто — кнопки нет
-	DonateURL = "https://web.tribute.tg/d/V6W"
+	DonateURL = "https://pay.cloudtips.ru/p/b1578b34"
 
 	connectedTimeout = 6 * time.Second
 	dedupeWindow     = 10 * time.Minute

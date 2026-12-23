@@ -9,7 +9,7 @@
 
 Программа для Яндекс Музыки, которая возвращает оригинальные версии зацензуренных треков, а удалённые треки и альбомы — обратно в каталог.
 
-[![Поддержать проект](https://img.shields.io/badge/Поддержать_проект-Tribute-E25573?style=for-the-badge)](https://web.tribute.tg/d/V6W)
+[![Поддержать проект](https://img.shields.io/badge/Поддержать_проект-CloudTips-E25573?style=for-the-badge)](https://pay.cloudtips.ru/p/b1578b34)
 
 <img alt="Окно F_ckCensor: светлая и тёмная тема" src="images/app_home.png" />
 
