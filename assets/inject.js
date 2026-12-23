@@ -26,10 +26,13 @@
     let lastRecheck = 0;
     let pushedActive = null;
 
-    // Папка данных F_ckCensor: %LOCALAPPDATA%\F_ckCensor в Windows, ~/Library/Application Support/F_ckCensor в macOS
+    // Папка данных F_ckCensor: %LOCALAPPDATA%\F_ckCensor в Windows,
+    // ~/Library/Application Support/F_ckCensor в macOS, $XDG_DATA_HOME/F_ckCensor в Linux
     const DATA_DIR = process.platform === 'win32'
         ? require('path').join(process.env.LOCALAPPDATA || '', 'F_ckCensor')
-        : require('path').join(require('os').homedir(), 'Library', 'Application Support', 'F_ckCensor');
+        : process.platform === 'darwin'
+            ? require('path').join(require('os').homedir(), 'Library', 'Application Support', 'F_ckCensor')
+            : require('path').join(process.env.XDG_DATA_HOME || require('path').join(require('os').homedir(), '.local', 'share'), 'F_ckCensor');
 
     // Лог главного процесса и сообщений [F_ckCensor] из окна
     const LOG_PATH = require('path').join(DATA_DIR, 'ym.log');

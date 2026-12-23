@@ -4,8 +4,6 @@ package tray
 import (
 	"runtime"
 
-	"github.com/getlantern/systray"
-
 	"github.com/S4YN3X/F_ckCensor/assets"
 	"github.com/S4YN3X/F_ckCensor/internal/app"
 )
@@ -45,23 +43,24 @@ func toggleTitle(s app.State) string {
 	return "включить"
 }
 
-// Run строит меню и обрабатывает клики. Вызывается из systray.Run(onReady).
+// Run строит меню и обрабатывает клики. Вызывается из RunLoop(onReady).
 // extra (может быть nil) добавляет свои пункты — перед «выходом».
 func Run(a *app.App, openWindow func(), extra func()) {
-	mStatus := systray.AddMenuItem("", "")
+	mStatus := addMenuItem("", "")
 	mStatus.Disable()
-	systray.AddSeparator()
-	mToggle := systray.AddMenuItem("", "")
-	mOpen := systray.AddMenuItem("открыть окно", "")
-	mRestart := systray.AddMenuItem("перезапустить яндекс музыку", "")
+	addSeparator()
+	mToggle := addMenuItem("", "")
+	mOpen := addMenuItem("открыть окно", "")
+	mRestart := addMenuItem("перезапустить яндекс музыку", "")
 	if extra != nil {
-		systray.AddSeparator()
+		addSeparator()
 		extra()
 	}
-	systray.AddSeparator()
-	mQuit := systray.AddMenuItem("выход", "закрыть f_ckcensor")
+	addSeparator()
+	mQuit := addMenuItem("выход", "закрыть f_ckcensor")
 
 	onReopen(openWindow)
+	setOnTapped(openWindow)
 	// видимость применяем и при запуске: macOS сама запоминает скрытый значок между запусками
 	var menuBarShown *bool
 	update := func() {
@@ -77,15 +76,19 @@ func Run(a *app.App, openWindow func(), extra func()) {
 			dot = "● "
 		}
 		// иконка под тему программы; при смене темы в настройках меняется сразу
-		if runtime.GOOS == "darwin" {
+		switch runtime.GOOS {
+		case "darwin":
 			// строка меню macOS: «шаблонная» иконка — система сама красит её под светлую и тёмную тему
 			ico := assets.Icon(false, active)
-			systray.SetTemplateIcon(ico, ico)
-		} else {
-			systray.SetIcon(assets.Icon(a.DarkIcons(), active))
+			setTemplateIcon(ico, ico)
+		case "linux":
+			// StatusNotifierItem (D-Bus) принимает PNG-кадр
+			setIcon(assets.IconPNG(a.DarkIcons(), active, 64))
+		default:
+			setIcon(assets.Icon(a.DarkIcons(), active))
 		}
 		mStatus.SetTitle(dot + status)
-		systray.SetTooltip("F_ckCensor — " + status)
+		setTooltip("F_ckCensor — " + status)
 
 		mToggle.SetTitle(toggleTitle(s))
 		if s.Busy != "" || s.Patch == app.PatchNoYM {
@@ -105,14 +108,14 @@ func Run(a *app.App, openWindow func(), extra func()) {
 	go func() {
 		for {
 			select {
-			case <-mToggle.ClickedCh:
+			case <-mToggle.Clicked():
 				a.Toggle()
-			case <-mOpen.ClickedCh:
+			case <-mOpen.Clicked():
 				openWindow()
-			case <-mRestart.ClickedCh:
+			case <-mRestart.Clicked():
 				a.RestartYM()
-			case <-mQuit.ClickedCh:
-				systray.Quit()
+			case <-mQuit.Clicked():
+				Quit()
 				return
 			}
 		}

@@ -206,6 +206,9 @@ func patchFilesKey(dir string) string {
 	}
 	key := dir
 	for _, p := range []string{ym.ASARPath(dir), ym.ASARPath(dir) + ".bak", ym.IntegrityPath(dir)} {
+		if p == "" {
+			continue
+		}
 		if fi, err := os.Stat(p); err == nil {
 			key += fmt.Sprintf("|%d:%d", fi.Size(), fi.ModTime().UnixNano())
 		} else {
@@ -294,19 +297,25 @@ func (a *App) InstallPatch() {
 		if dir == "" {
 			return fmt.Errorf("яндекс музыка не найдена")
 		}
-		ym.Kill()
+		if killBeforePatch {
+			ym.Kill()
+		}
 		// Patch сам справляется со старой версией скрипта и с повреждённой установкой,
-		// а при ошибке возвращает asar как было — поэтому клиент запускаем в любом случае
-		err := asarpatch.Patch(ym.ASARPath(dir), ym.IntegrityPath(dir), a.script)
+		// а при ошибке возвращает asar как было — поэтому на Windows/macOS клиент запускаем
+		// в любом случае. На Linux перезапуск нужен только при успешном изменении файлов.
+		err := asarpatch.PatchWith(ym.ASARPath(dir), ym.IntegrityPath(dir), a.script, patchWriteFunc)
 		if err == nil {
 			// macOS: изменённое приложение надо переподписать, иначе оно не запустится
 			err = ym.AfterPatch(dir)
 		}
 		err = ym.Explain(err)
 		if err == nil {
+			if !killBeforePatch {
+				ym.Kill()
+			}
 			a.store.UpdateSettings(func(s *store.Settings) { s.Enabled = true })
 		}
-		if a.store.Settings().RestartYM {
+		if a.store.Settings().RestartYM && (killBeforePatch || err == nil) {
 			if lerr := ym.Launch(dir); err == nil {
 				err = lerr
 			}
@@ -326,13 +335,18 @@ func (a *App) RemovePatch() {
 		if dir == "" {
 			return fmt.Errorf("яндекс музыка не найдена")
 		}
-		ym.Kill()
-		err := asarpatch.Unpatch(ym.ASARPath(dir), ym.IntegrityPath(dir))
+		if killBeforePatch {
+			ym.Kill()
+		}
+		err := asarpatch.UnpatchWith(ym.ASARPath(dir), ym.IntegrityPath(dir), patchWriteFunc)
 		if err == nil {
 			err = ym.AfterPatch(dir)
 		}
 		err = ym.Explain(err)
-		if a.store.Settings().RestartYM {
+		if err == nil && !killBeforePatch {
+			ym.Kill()
+		}
+		if a.store.Settings().RestartYM && (killBeforePatch || err == nil) {
 			if lerr := ym.Launch(dir); err == nil {
 				err = lerr
 			}
