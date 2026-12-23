@@ -2,8 +2,6 @@
 ;(function() {
     'use strict';
 
-    let apiHeaders = null;
-
     // Список замен в формате list_v2.json — один, в организации fcensor-data: в нём и свои замены,
     // и всё из FckCensorData; звук разложен по репозиториям FkCensorData_NN (хранилища списка).
     // Два списка программа сводила сама, и расхождения между ними давали ошибки
@@ -358,6 +356,11 @@
     // fresh — в обход кэша GitHub, если не вышло узнать последний коммит
     async function fetchList(list, fresh) {
         const atHead = await listUrlAtHead(list);
+        const curSha = listShas[list.url] && listShas[list.url].sha;
+        const prev = loadedLists[list.name];
+        if (!fresh && curSha && prev && prev._sha === curSha) {
+            return { unchanged: true };
+        }
         return new Promise((resolve) => {
             try {
                 const url = atHead || (fresh ? list.url + (list.url.includes('?') ? '&' : '?') + 't=' + Date.now() : list.url);
@@ -371,7 +374,9 @@
                             return resolve(null);
                         }
                         try {
-                            resolve(parseListV2(JSON.parse(Buffer.concat(chunks).toString('utf8'))));
+                            const parsed = parseListV2(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+                            if (curSha) parsed._sha = curSha;
+                            resolve(parsed);
                         } catch(e) {
                             log(list.name + ': parse error:', e.message);
                             resolve(null);
@@ -421,7 +426,7 @@
         let updated = false;
         LISTS.forEach((l, i) => {
             const p = results[i];
-            if (!p) return;
+            if (!p || p.unchanged) return;
             const count = Object.keys(p.replacements).length;
             const prev = loadedLists[l.name];
             // Пустой список вместо непустого почти наверняка значит смену формата — старый не трогаем
@@ -460,6 +465,7 @@
 (function() {
     if (window.__fkCensorInjected) return;
     window.__fkCensorInjected = true;
+    let apiHeaders = null;
 
     // Читаем список при каждом вызове: синхронизация обновляет только window.__fkCensorReplacements
     function getReplacementUrl(trackId) {
@@ -2118,26 +2124,51 @@
         }
     }
 
-    // Обновляем не чаще раза в 300 мс: клиент перерисовывает DOM постоянно (прогресс, анимации)
+    // Обновляем не чаще раза в 500 мс и не сканируем DOM, пока окно скрыто
     let badgeTimer = null;
     function scheduleBadges() {
-        if (badgeTimer) return;
+        if (badgeTimer || document.hidden) return;
         badgeTimer = setTimeout(() => {
             badgeTimer = null;
-            try { refreshBadges(); } catch (e) { console.error('[F_ckCensor] значки:', e && e.message); }
-        }, 300);
+            if (document.hidden) return;
+            try { refreshBadges(); injectUncensoredButton(); } catch (e) { console.error('[F_ckCensor] значки:', e && e.message); }
+        }, 500);
     }
     window.__fkcBadgesRefresh = scheduleBadges;
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleBadges(); });
 
     (function startBadges() {
         if (!document.body) return setTimeout(startBadges, 200);
         new MutationObserver((mutations) => {
-            // Свои значки не перезапускают обход
-            // Пункт «Подменить трек» нужен сразу, пока меню открыто
-            if (mutations.some((mu) => mu.addedNodes.length)) {
-                try { injectTrackMenus(); injectAlbumMenus(); injectPlaylistMenus(); injectUncensoredButton(); } catch (e) { console.error('[F_ckCensor] меню:', e && e.message); }
+            if (document.hidden) return;
+            // Свои значки не перезапускают обход; меню ищем только когда добавлены DOM-элементы
+            let hasElementAdded = false;
+            let onlyOwnBadges = true;
+            for (const mu of mutations) {
+                if (mu.type !== 'childList') { onlyOwnBadges = false; continue; }
+                for (const n of mu.addedNodes) {
+                    if (n.nodeType === 1) {
+                        if (!n.hasAttribute || !n.hasAttribute(BADGE_ATTR)) {
+                            hasElementAdded = true;
+                            onlyOwnBadges = false;
+                        }
+                    } else {
+                        onlyOwnBadges = false;
+                    }
+                }
+                if (onlyOwnBadges) {
+                    for (const n of mu.removedNodes) {
+                        if (n.nodeType !== 1 || !n.hasAttribute || !n.hasAttribute(BADGE_ATTR)) {
+                            onlyOwnBadges = false;
+                            break;
+                        }
+                    }
+                }
             }
-            if (mutations.every((mu) => [...mu.addedNodes, ...mu.removedNodes].every((n) => n.nodeType === 1 && n.hasAttribute && n.hasAttribute(BADGE_ATTR)) && mu.type === 'childList')) return;
+            if (hasElementAdded) {
+                try { injectTrackMenus(); injectAlbumMenus(); injectPlaylistMenus(); } catch (e) { console.error('[F_ckCensor] меню:', e && e.message); }
+            }
+            if (onlyOwnBadges) return;
             scheduleBadges();
         }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['href'] });
         scheduleBadges();
@@ -4581,6 +4612,8 @@
         let nowPlaying = null;
         for (const wc of webContents.getAllWebContents()) {
             if (wc.isDestroyed()) continue;
+            const u = wc.getURL ? wc.getURL() : '';
+            if (u && !u.startsWith('music-application:') && !u.startsWith('https://music.yandex.')) continue;
             try {
                 const r = await wc.executeJavaScript('window.__fkcTake ? window.__fkcTake() : null');
                 if (!r) continue;

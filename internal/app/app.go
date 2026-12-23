@@ -262,6 +262,8 @@ func (a *App) run(label string, f func() error) {
 	go func() {
 		err := f()
 		a.RefreshPatch()
+		runtime.GC()
+		debug.FreeOSMemory()
 		a.mu.Lock()
 		a.busy = ""
 		if err != nil {
