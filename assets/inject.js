@@ -1932,9 +1932,24 @@
 
     function trackIdFromTitle(title) {
         const a = title.querySelector('a[data-test-id="TRACK_TITLE"], a[href*="trackId="]');
-        if (!a) return null;
-        try { return new URL(a.getAttribute('href'), location.href).searchParams.get('trackId'); }
-        catch (_) { return null; }
+        if (a) {
+            try {
+                const id = new URL(a.getAttribute('href'), location.href).searchParams.get('trackId');
+                if (id) return id;
+            } catch (_) {}
+        }
+        // Полноэкранный плеер и экран текста песен рендерят Meta с withAlbumLink: false (без <a>):
+        // берём id трека из React Fiber самого компонента Meta
+        const key = Object.keys(title).find((k) => k.startsWith('__reactFiber$'));
+        let f = key ? title[key] : null;
+        for (let i = 0; f && i < 25; i++, f = f.return) {
+            const p = f.memoizedProps;
+            if (!p) continue;
+            if (p.track && p.track.id != null) return String(p.track.id);
+            if (p.objectType === 'track' && p.objectId != null) return String(p.objectId);
+            if (p.trackId != null) return String(p.trackId);
+        }
+        return null;
     }
 
     // Разметка как у родной метки 18+: минифицированные классы берём у неё же,
@@ -2093,9 +2108,53 @@
         button.appendChild(icon);
     }
 
+    function vibeTrackId(el, bar) {
+        const direct = trackIdFromFiber(el) || (bar && trackIdFromFiber(bar));
+        if (direct) return direct;
+        for (const node of [el, bar]) {
+            const key = node && Object.keys(node).find((k) => k.startsWith('__reactFiber$'));
+            let f = key ? node[key] : null;
+            for (let i = 0; f && i < 60; i++, f = f.return) {
+                const p = f.memoizedProps;
+                if (!p) continue;
+                if (p.trackId != null) return String(p.trackId);
+                if (p.track && p.track.id != null) return String(p.track.id);
+                if (p.entityMeta && p.entityMeta.id != null) return String(p.entityMeta.id);
+            }
+        }
+        return null;
+    }
+
+    function updateVibeTrackTitle(el) {
+        const bar = el.closest('[data-test-id="VIBE_PLAYERBAR"]') || document.querySelector('[data-test-id="VIBE_PLAYERBAR"]');
+        const spoofed = isTrackSpoofed(vibeTrackId(el, bar)) && !hasAddonBadge(el);
+        const candidates = [...el.querySelectorAll('[class*="VibePlayerbarTrackName_trackNameText__"]')]
+            .filter((n) => !n.closest('[aria-hidden="true"]'));
+        const targets = candidates.length ? candidates : [el];
+        el.querySelectorAll('[' + BADGE_ATTR + ']').forEach((b) => {
+            if (!spoofed || !targets.includes(b.parentElement)) b.remove();
+        });
+        if (!spoofed) return;
+        for (const target of targets) {
+            let badge = target.querySelector(':scope > [' + BADGE_ATTR + ']');
+            if (!badge) {
+                badge = makeBadge('Трек был подменён F_ckCensor');
+                badge.className = '';
+                badge.style.cssText = 'display:inline-flex;align-items:center;margin-left:0.28em;vertical-align:-0.1em;flex-shrink:0;opacity:0.85';
+                const svg = badge.querySelector('svg');
+                if (svg) {
+                    svg.setAttribute('class', '');
+                    svg.style.cssText = 'width:0.72em;height:0.72em;display:block';
+                }
+            }
+            if (target.lastElementChild !== badge) target.appendChild(badge);
+        }
+    }
+
     function refreshBadges() {
         if (rendererLoaded) refreshLoadedIndicator();
         document.querySelectorAll('[class*="Meta_titleContainer__"]').forEach(updateTrackTitle);
+        document.querySelectorAll('[data-test-id="VIBE_PLAYERBAR_TRACK_NAME"]').forEach(updateVibeTrackTitle);
 
         const params = new URLSearchParams(location.search);
         const m = getMeta();
