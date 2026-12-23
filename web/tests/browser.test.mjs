@@ -11,7 +11,7 @@ const api = 'https://api.music.yandex.ru';
 const raw = 'https://raw.githubusercontent.com';
 const id = '70123456';
 const id2 = '70123457';
-const asset = raw + '/fcensor-data/FkCensorData_01/refs/heads/main/tracks/' + id;
+const asset = 'https://s3.spb.sprinthost.ru/s3-1030490/tracks/' + id;
 const lyric = raw + '/fcensor-data/FkCensorData/refs/heads/main/lyrics/test.lrc';
 const yandex = 'https://media.example.net/original';
 const fixtureVersion = 'a'.repeat(64);
@@ -76,6 +76,8 @@ test('Chrome MV3: оригинальная база, управление, ме�
         }, 'Не загрузился оригинальный список', 30000);
         const first = await background.evaluate(async () => (await chrome.storage.local.get('databaseStatus')).databaseStatus);
         assert.ok(count > 100 && first.revision);
+        const source = await background.evaluate(async () => (await chrome.storage.local.get('database')).database.source);
+        assert.equal(source, 'https://s3.spb.sprinthost.ru/s3-1030490/list_v2.json');
         await popup.locator('#refresh').click();
         await popup.getByText('Проверили свежую версию базы').waitFor();
         const next = await background.evaluate(async () => (await chrome.storage.local.get('databaseStatus')).databaseStatus);
@@ -188,6 +190,8 @@ test('Chrome MV3: оригинальная база, управление, ме�
             return response.clone().json();
         }, { url: api + path, auth });
         await testNativeControls({ context, music, asset, id, yandex, get });
+        const currentWorker = context.serviceWorkers()[0] ?? await context.waitForEvent('serviceworker');
+        const replacementsBefore = await currentWorker.evaluate(async () => (await chrome.storage.session.get('replacements')).replacements ?? 0);
         const single = '/get-file-info?trackId=' + id;
         assert.match((await get(a, single)).downloadInfo.urls[0], /^blob:/);
         assert.match((await get(b, '/resources/v2/file-info?trackId=' + id)).urls[0], /^blob:/);
@@ -239,7 +243,7 @@ await a.getByRole('button', { name: 'Закрыть плеер F_ckCensor' }).cl
         }, batch.downloadInfos[0].url);
         const testPopup = await context.newPage();
         await testPopup.goto(origin + '/ui/popup.html');
-        await eventually(() => testPopup.locator('#replacements').textContent().then((text) => text === '1'), 'Счётчик запущенной замены');
+        await eventually(() => testPopup.locator('#replacements').textContent().then((text) => Number(text) > replacementsBefore), 'Счётчик запущенной замены');
 
         const testOptions = await context.newPage();
         await testOptions.goto(origin + '/ui/options.html');

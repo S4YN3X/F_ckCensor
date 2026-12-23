@@ -45,18 +45,18 @@ function schedule() {
     return alarmPromise;
 }
 
-function launch() {
+function launch(force = false) {
     void schedule().catch(console.error);
-    void updateDatabase().catch(console.error);
+    void updateDatabase(force).catch(console.error);
 }
 
 chrome.runtime.onInstalled.addListener(({ reason, previousVersion }) => {
     // До 0.2.3 синхронизация была экспериментальной и выключенной: сохранённый выбор сбрасывается к новому значению по умолчанию.
     const [major, minor, patch] = (previousVersion ?? '').split('.').map(Number);
     if (reason === 'update' && (major * 10000 + minor * 100 + patch) < 203) void local.remove('setting:followAudio');
-    launch();
+    launch(reason === 'update');
 });
-chrome.runtime.onStartup.addListener(launch);
+chrome.runtime.onStartup.addListener(() => launch());
 chrome.alarms.onAlarm.addListener(({ name }) => { if (name === alarmName) launch(); });
 
 function fromMusic(sender) {

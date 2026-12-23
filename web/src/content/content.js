@@ -1,4 +1,6 @@
 ﻿(() => {
+    /* SOURCE ASSETS */
+
     const origin = 'https://music.yandex.ru';
     let revision;
     let data;
@@ -72,24 +74,17 @@
         let bytes = null;
         const path = kind === 'audio' ? data?.replacements[id]?.url
             : kind === 'cover' ? data?.meta.albums[id]?.coverUri : data?.meta.tracks[id]?.__fckCensor?.lyrics;
-        if (enabled && typeof path === 'string') {
+        const url = sourceAsset(path, kind);
+        if (enabled && url) {
             try {
-                const url = new URL(path.includes('://') ? path : 'https://' + path);
-                const audioPath = /^\/fcensor-data\/FkCensorData(?:_\d+)?\/(?:refs\/heads\/main|main|[0-9a-f]{40})\/tracks\/[^/]+$/;
-                const lyricsPath = /^\/fcensor-data\/FkCensorData\/(?:refs\/heads\/main|main|[0-9a-f]{40})\/lyrics\/[^/]+$/;
-                const coverPath = /^\/fcensor-data\/FkCensorData\/(?:refs\/heads\/main|main|[0-9a-f]{40})\/covers\/[^/]+\.(?:png|jpe?g)$/i;
-                const pattern = kind === 'audio' ? audioPath : kind === 'cover' ? coverPath : lyricsPath;
                 // звук бывает и во FLAC 24 бит: трек на 2–3 минуты весит 30–40 МБ
                 const limit = kind === 'audio' ? 64 * 1024 * 1024 : kind === 'cover' ? 2 * 1024 * 1024 : 128 * 1024;
-                if (url.origin === 'https://raw.githubusercontent.com' && !url.username && !url.password
-                    && pattern.test(url.pathname)) {
-                    const response = await fetch(url.href, {
-                        credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
-                        signal,
-                    });
-                    if (response.ok && response.body && Number(response.headers.get('content-length')) <= limit) {
-                        bytes = await readAsset(response.body, limit);
-                    }
+                const response = await fetch(url, {
+                    credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+                    signal,
+                });
+                if (response.ok && response.body && Number(response.headers.get('content-length')) <= limit) {
+                    bytes = await readAsset(response.body, limit);
                 }
             } catch {
                 // Возвращаем ответ сайта, если источник недоступен или ответ неполный.

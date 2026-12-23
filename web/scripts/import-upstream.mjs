@@ -12,12 +12,11 @@ const section = (start, end) => {
 };
 const notice = '// Extracted from S4YN3X/F_ckCensor assets/inject.js (MIT, see LICENSE).\n';
 await writeFile('src/original/list.mjs', notice
-    + section('    const LISTS = [', '    const APP_SYNC_MS')
+    + section('    const SYNC_MS', '    const APP_SYNC_MS')
     + section('    const COMPAT_VERSION', '    // trackId ->')
     + section('    function compareVersions', '    // Последний удачно')
-    + section('    function githubParts', '    async function listUrlAtHead')
     + section('    function mergeLists', '    // Когда началась')
-    + '\nexport { LISTS, SYNC_MS, parseListV2, mergeLists, githubParts };\n');
+    + '\nexport { SYNC_MS, parseListV2, mergeLists };\n');
 
 // Глобальные переменные главного окна десктопной версии живут в объекте fkc внутри замыкания адаптера.
 const local = (code) => code.replaceAll('window.__fk', 'fkc.__fk');

@@ -128,7 +128,7 @@
     const localTracks = {};
     const getMeta = () => database?.meta ?? EMPTY_META;
     const albumMeta = (id) => getMeta().albums[id];
-    const getReplacementUrl = (id) => asset(database?.replacements[id]?.url, 'audio');
+    const getReplacementUrl = (id) => sourceAsset(database?.replacements[id]?.url, 'audio');
     const codecFor = () => 'mp3';
     // Свои запросы идут той же cookie-сессией и с теми же служебными заголовками, что у клиента.
     // Ответ разбирается через перехваченный Response.json, поэтому проходит ту же подмену.
@@ -183,18 +183,7 @@
         return null;
     }
 
-    function asset(value, type) {
-        try {
-            const url = new URL(value.includes('://') ? value : 'https://' + value);
-            const path = type === 'lyrics'
-                ? /^\/fcensor-data\/FkCensorData\/(?:refs\/heads\/main|main|[0-9a-f]{40})\/lyrics\/[^/]+$/
-                : /^\/fcensor-data\/FkCensorData(?:_\d+)?\/(?:refs\/heads\/main|main|[0-9a-f]{40})\/tracks\/[^/]+$/;
-            if (url.origin === 'https://raw.githubusercontent.com' && !url.username && !url.password && path.test(url.pathname)) {
-                return url.href;
-            }
-        } catch {}
-        return null;
-    }
+    /* SOURCE ASSETS */
 
     function readyToPatch() {
         return enabled && database;
@@ -277,7 +266,7 @@
             rememberSiteStreams(id, info.urls);
             schedulePresentation(false);
         }
-        const original = asset(database.replacements[id]?.url, 'audio');
+        const original = sourceAsset(database.replacements[id]?.url, 'audio');
         if (info.key || info.transport === 'encraw') {
             if (original && authenticated) {
                 if (protectedTracks.size >= 100) protectedTracks.delete(protectedTracks.values().next().value);
@@ -312,7 +301,7 @@
             || info.preview || info.isPreview || info.quality === 'preview' || info.error
             || !Array.isArray(info.urls)
             || !info.urls.some((url) => siteStreams.get(streamKey(url)) === nextId)) return;
-        const original = asset(database.replacements[nextId]?.url, 'audio');
+        const original = sourceAsset(database.replacements[nextId]?.url, 'audio');
         if (!original || failed.has(original) || objectUrls.has(original) || pendingAudio.has(original)) return;
 
         // Пакетный запрос идёт в порядке предзагрузки Яндекса. Версия из базы
@@ -428,7 +417,7 @@
         if (!match) return response;
         const contextRevision = revision;
         const entry = lyricsOf(match[1]);
-        const originalUrl = entry && asset(entry.url, 'lyrics');
+        const originalUrl = entry && sourceAsset(entry.url, 'lyrics');
         if (!originalUrl) return response;
         try {
             let original = response.ok ? await nativeJson.call(response.clone()) : null;
@@ -520,7 +509,7 @@
             if (streamId === null) return null;
             const link = streamId ? null : barLink();
             const id = streamId ?? (link && routeIds(link.href).track);
-            const url = isNum(id) && asset(database.replacements[id]?.url, 'audio');
+            const url = isNum(id) && sourceAsset(database.replacements[id]?.url, 'audio');
             if (!url || failed.has(url)) return null;
             if (streamId) return { id, url, fromStream: true };
             // У MediaSource URL непрозрачный. Для версий разной длины дополнительно
@@ -619,7 +608,7 @@
 
     let trackAction;
     function presentTrackAction(id, anchor, name) {
-        const available = anchor && readyToPatch() && asset(database.replacements[id]?.url, 'audio');
+        const available = anchor && readyToPatch() && sourceAsset(database.replacements[id]?.url, 'audio');
         const floating = anchor?.tagName !== 'H1';
         const mounted = floating ? trackAction?.parentElement === document.body : trackAction?.isConnected && trackAction.parentElement === anchor?.parentElement;
         if (available && mounted && trackAction.dataset.fkcPlay === id) return;
@@ -716,11 +705,13 @@
         }
     }
 
-    // CSP сайта не пропускает картинки GitHub: обложки из базы загружаются тем же мостом и подставляются как blob.
+    // CSP сайта может блокировать обложки из каталога, поэтому мост загружает их как blob.
     const coverBlobs = new Map();
-    function coverKey(url) {
-        const match = /raw\.githubusercontent\.com\/fcensor-data\/FkCensorData\/[^\s"')]*\/covers\/(\d+)\.(?:png|jpe?g)/i.exec(url);
-        return match?.[1];
+    const catalogCoverSelector = 'img[src*="raw.githubusercontent.com/fcensor-data/"], img[src*="s3.spb.sprinthost.ru/s3-1030490/covers/"]';
+    function coverKey(value) {
+        const url = sourceAsset(value, 'cover');
+        if (!url) return null;
+        return /\/(\d+)\.(?:png|jpe?g)$/i.exec(new URL(url).pathname)?.[1];
     }
     let coverBytes = 0;
     let coverCount = 0;
@@ -783,7 +774,7 @@
         return entry.url;
     }
     function presentCovers(scope) {
-        for (const image of scope.querySelectorAll('img[src*="raw.githubusercontent.com/fcensor-data/"]')) {
+        for (const image of scope.querySelectorAll(catalogCoverSelector)) {
             const id = coverKey(image.getAttribute('src'));
             if (!id) continue;
             void cachedCover(id).then((url) => {
@@ -798,9 +789,8 @@
         }
     }
 
-    const githubCover = (uri) => coverKey(uri ?? '');
     function blobCover(uri) {
-        const id = githubCover(uri);
+        const id = coverKey(uri);
         if (!id) return null;
         return cachedCover(id);
     }
@@ -809,7 +799,7 @@
         for (const link of container.querySelectorAll('a[href*="/album/"], a[href*="/track/"]')) {
             const { track, album } = routeIds(link.href);
             const uri = getMeta().tracks[track]?.coverUri ?? albumMeta(track && getMeta().trackAlbums[track])?.coverUri ?? albumMeta(album)?.coverUri;
-            if (githubCover(uri)) return uri;
+            if (coverKey(uri)) return uri;
         }
         return null;
     }
@@ -835,7 +825,7 @@
             box.append(image);
             void url.then((value) => {
                 if (!image.isConnected) return;
-                if (value && coverBlobs.get(githubCover(uri))?.url === value
+                if (value && coverBlobs.get(coverKey(uri))?.url === value
                     && card.contains(image) && coverFor(card) === uri) {
                     image.src = value;
                 } else {
@@ -1032,7 +1022,7 @@
     const dirty = new Set();
     let fullScan = true;
     const titleSelector = 'a[data-test-id="TRACK_TITLE"], a[class*="Meta_title__"], a[class*="Meta_albumLink__"]';
-    const relevant = titleSelector + ', ' + wavePlayerSelector + ', ' + waveTitleSelector + ', h1, a[href*="/track/"], img[src*="raw.githubusercontent.com"], use, [class*="CommonLayout_playerBar"], [class*="CommonTrack_root"]';
+    const relevant = titleSelector + ', ' + wavePlayerSelector + ', ' + waveTitleSelector + ', h1, a[href*="/track/"], ' + catalogCoverSelector + ', use, [class*="CommonLayout_playerBar"], [class*="CommonTrack_root"]';
     function changed(records) {
         for (const record of records) {
             const target = record.target.nodeType === Node.ELEMENT_NODE ? record.target : record.target.parentElement;
@@ -1040,7 +1030,7 @@
             const label = target.closest(titleSelector + ', ' + waveTitleSelector + ', h1');
             if (label) dirty.add(label.matches(titleSelector) ? label : label.parentElement);
             else if (record.type === 'attributes') {
-                if (target.matches('a, use, button, img[src*="raw.githubusercontent.com"]')) dirty.add(target.parentElement);
+                if (target.matches('a, use, button, ' + catalogCoverSelector)) dirty.add(target.parentElement);
             } else if (record.type === 'childList') {
                 for (const child of record.addedNodes) {
                     if (child.nodeType === 1 && (child.matches(relevant) || child.querySelector(relevant)

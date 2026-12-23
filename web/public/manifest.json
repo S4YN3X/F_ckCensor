@@ -5,7 +5,7 @@
   "minimum_chrome_version": "120",
   "description": "Подмены F_ckCensor для веб-версии Яндекс Музыки",
   "permissions": ["storage", "alarms"],
-  "host_permissions": ["https://api.github.com/*", "https://raw.githubusercontent.com/*", "https://pzomqvgckpgkshxhpite.supabase.co/*", "https://mrqlfhiqjinueibsxnof.supabase.co/*"],
+  "host_permissions": ["https://s3.spb.sprinthost.ru/*", "https://raw.githubusercontent.com/*", "https://pzomqvgckpgkshxhpite.supabase.co/*", "https://mrqlfhiqjinueibsxnof.supabase.co/*"],
   "background": { "service_worker": "background.mjs", "type": "module" },
   "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
   "action": { "default_popup": "ui/popup.html", "default_icon": { "16": "icons/16.png", "32": "icons/32.png" } },

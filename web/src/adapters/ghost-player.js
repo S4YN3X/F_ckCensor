@@ -342,7 +342,7 @@ function createSeparatePlayer() {
 }
 
 async function playSeparate(id, label, queue) {
-    const original = readyToPatch() && asset(database.replacements[id]?.url, 'audio');
+    const original = readyToPatch() && sourceAsset(database.replacements[id]?.url, 'audio');
     if (!original) return;
     follower.stop();
     pauseSite();

@@ -1,10 +1,8 @@
-﻿import { LISTS, githubParts, mergeLists, parseListV2 } from '../original/list.mjs';
+﻿import { mergeLists, parseListV2 } from '../original/list.mjs';
+import { s3Origin, s3Prefix, sourceAsset } from './assets.mjs';
 
-export const listUrl = LISTS[0].url;
-const github = githubParts(listUrl);
-export const headUrl = 'https://api.github.com/repos/' + github.owner + '/' + github.repo + '/commits/' + github.branch;
-const rawRoot = 'https://raw.githubusercontent.com/' + github.owner + '/' + github.repo + '/';
-const shaPattern = /^[0-9a-f]{40}$/;
+export const listUrl = s3Origin + s3Prefix + 'list_v2.json';
+export const fallbackListUrl = 'https://raw.githubusercontent.com/fcensor-data/FkCensorData/refs/heads/main/list_v2.json';
 const idPattern = /^\d{1,20}$/;
 const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const forbiddenKeys = new Set(['__proto__', 'prototype', 'constructor']);
@@ -14,19 +12,6 @@ function safeTree(value, depth = 0) {
     if (depth > 20) return false;
     if (value === null || typeof value !== 'object') return true;
     return Object.entries(value).every(([key, item]) => !forbiddenKeys.has(key) && safeTree(item, depth + 1));
-}
-
-export function sourceAsset(value, type) {
-    try {
-        const url = new URL(value.includes('://') ? value : 'https://' + value);
-        const path = type === 'audio'
-            ? /^\/fcensor-data\/FkCensorData(?:_\d+)?\/(?:refs\/heads\/main|main|[0-9a-f]{40})\/tracks\/[^/]+$/
-            : /^\/fcensor-data\/FkCensorData\/(?:refs\/heads\/main|main|[0-9a-f]{40})\/lyrics\/[^/]+$/;
-        if (url.origin === 'https://raw.githubusercontent.com' && !url.username && !url.password && path.test(url.pathname)) {
-            return url.href;
-        }
-    } catch {}
-    return null;
 }
 
 function checkMap(value, checkValue) {
@@ -83,41 +68,29 @@ async function boundedText(response, limit) {
 }
 
 export async function refreshList(cache, fetcher = fetch) {
-    const get = (url, headers) => fetcher(url, {
-        credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
-        cache: 'no-store', signal: AbortSignal.timeout(20000), headers,
-    });
-    let head;
-    try {
-        const headers = { Accept: 'application/vnd.github.sha' };
-        if (cache?.headEtag) headers['If-None-Match'] = cache.headEtag;
-        const response = await get(headUrl, headers);
-        if (response.status === 304 && cache?.sha) return cache;
-        if (response.ok) {
-            const sha = (await boundedText(response, 256)).trim();
-            if (shaPattern.test(sha)) head = { sha, headEtag: response.headers.get('etag') || '"' + sha + '"' };
-        }
-    } catch {
-        // При сбое API проверяем исходный адрес ветки.
-    }
-    if (head && head.sha === cache?.sha) return { ...cache, ...head };
     const download = async (url) => {
         const headers = {};
-        if (url === listUrl && cache?.branchEtag) headers['If-None-Match'] = cache.branchEtag;
-        const response = await get(url, headers);
-        if (response.status === 304 && cache && url === listUrl) return cache;
+        if (cache?.source === url && cache.etag) headers['If-None-Match'] = cache.etag;
+        const response = await fetcher(url, {
+            credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+            cache: 'no-store', signal: AbortSignal.timeout(20000), headers,
+        });
+        if (response.status === 304 && cache?.source === url) return cache;
         if (!response.ok) throw new Error('Источник ответил HTTP ' + response.status);
         const text = await boundedText(response, maxBytes);
         const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-        const digest = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
-        const version = url === listUrl ? { branchEtag: response.headers.get('etag'), sha: null, headEtag: null } : head;
-        if (cache?.revision === digest) return { ...cache, ...version };
+        const revision = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('');
+        const version = { source: url, etag: response.headers.get('etag') };
+        if (cache?.revision === revision) return { ...cache, ...version };
         const data = decodeList(JSON.parse(text));
-        return { format: 1, revision: digest, updatedAt: Date.now(), count: Object.keys(data.replacements).length, data, ...version };
+        return { format: 1, revision, updatedAt: Date.now(), count: Object.keys(data.replacements).length, data, ...version };
     };
-    if (head) {
-        try { return await download(rawRoot + head.sha + '/' + github.path); }
-        catch { /* Повторяем по адресу ветки, как при недоступности GitHub API. */ }
+    try {
+        return await download(listUrl);
+    } catch (error) {
+        // Как в десктопе, при недоступности S3 предпочитаем сохранённый каталог.
+        if (cache) throw error;
+        try { return await download(fallbackListUrl); }
+        catch { throw error; }
     }
-    return download(listUrl);
 }

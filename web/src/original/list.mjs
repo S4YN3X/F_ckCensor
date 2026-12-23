@@ -1,7 +1,4 @@
 // Extracted from S4YN3X/F_ckCensor assets/inject.js (MIT, see LICENSE).
-    const LISTS = [
-        { name: 'FkCensorData', url: 'https://raw.githubusercontent.com/fcensor-data/FkCensorData/refs/heads/main/list_v2.json' },
-    ];
     const SYNC_MS  = 10 * 60 * 1000;
     const COMPAT_VERSION = '2.0.0';
     function compareVersions(a, b) {
@@ -176,11 +173,6 @@
             }
         }
     }
-    function githubParts(url) {
-        const p = url.split('://').pop().split('/');
-        if (p[0] !== 'raw.githubusercontent.com' || p[3] !== 'refs' || p[4] !== 'heads' || p.length < 7) return null;
-        return { owner: p[1], repo: p[2], branch: p[5], path: p.slice(6).join('/') };
-    }
     function mergeLists(parsedLists) {
         const out = { replacements: {}, meta: { tracks: {}, albums: {}, artists: {}, insertions: {}, trackAlbums: {} } };
         for (const p of parsedLists) {
@@ -195,4 +187,4 @@
         return out;
     }
 
-export { LISTS, SYNC_MS, parseListV2, mergeLists, githubParts };
+export { SYNC_MS, parseListV2, mergeLists };
