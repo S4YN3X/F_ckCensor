@@ -1742,13 +1742,19 @@
     async function mergeSearch(url, data) {
         const body = resultOf(data);
         if (!body || !Array.isArray(body.results)) return;
-        let text = body.text || '', types = [];
-        try { const u = new URL(url); text = u.searchParams.get('text') || text; types = (u.searchParams.get('type') || '').split(','); } catch (_) {}
+        let text = body.text || '', types = [], filter = '';
+        try {
+            const params = new URL(url).searchParams;
+            if (Number(params.get('page') || 0) > 0) return;
+            text = params.get('text') || text;
+            types = params.getAll('type').flatMap((value) => value.split(',')).filter(Boolean);
+            filter = params.get('filter') || '';
+        } catch (_) {}
         const words = normText(text).split(' ').filter(Boolean);
         if (!words.length) return;
-        // первая страница; вкладка «Треки» или «Альбомы» — только свой тип
-        try { if (Number(new URL(url).searchParams.get('page') || 0) > 0) return; } catch (_) {}
-        const want = (t) => !types.length || !types[0] || types.includes(t);
+        // type перечисляет типы запроса, filter задаёт выбранную вкладку.
+        const want = (t) => (!filter || filter === 'top' || filter === t) && (!types.length || types.includes(t));
+        if (!['track', 'album', 'artist'].some(want)) return;
         const ix = await getSearchIndex();
         const match = (e) => words.every((w) => e.key.includes(w));
         // сначала точное совпадение названия, потом — начало названия
