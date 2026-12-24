@@ -1,0 +1,13 @@
+name: macOS runner diagnostics
+on: push
+permissions: {}
+jobs:
+  runner:
+    runs-on: macos-15
+    timeout-minutes: 3
+    steps:
+      - name: Check runner tools
+        run: |
+          uname -m
+          go version
+          xcodebuild -version
