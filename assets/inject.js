@@ -786,8 +786,13 @@
                 if (!t.coverUri && as.coverUri) t.coverUri = t.ogImage = as.coverUri;
             }
         }
-        if ((!isEmpty(s) || unblock) && t.available && Array.isArray(t.disclaimers)) {
-            t.disclaimers = t.disclaimers.filter((d) => !String(d).includes(RKN_DISCLAIMER));
+        if (unblock && Array.isArray(t.disclaimers)) {
+            const remaining = t.disclaimers.filter((d) => !String(d).includes(RKN_DISCLAIMER));
+            if (remaining.length !== t.disclaimers.length) {
+                // Клиент учитывает и запись с ID, и отдельный маркер modal.
+                t.disclaimers = remaining.some((d) => String(d).startsWith('modal:'))
+                    ? remaining : remaining.filter((d) => d !== 'modal');
+            }
         }
         // обложку, которую увидит клиент, запоминаем для истории F_ckCensor:
         // у удалённых треков публичный API обложки не отдаёт
