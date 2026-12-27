@@ -1,0 +1,51 @@
+name: Сообщить об ошибке
+description: Вылет, сбой установки или другая проблема с F_ckCensor.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Хотите добавить трек в базу?
+
+        Откройте меню ⋮ нужного трека и выберите **«Сообщить о цензуре»**. В некоторых версиях этот пункт находится внутри **«Подменить трек»**.
+
+        Запросы на добавление треков отправляйте через приложение. Если сама отправка сообщения не работает, опишите этот сбой здесь.
+  - type: checkboxes
+    attributes:
+      label: Перед отправкой
+      options:
+        - label: Я сообщаю об ошибке в приложении или расширении.
+          required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Платформа
+      options:
+        - Android
+        - Windows
+        - macOS
+        - Linux
+        - Веб-расширение
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Версии приложения и системы
+      description: Укажите версии F_ckCensor, Яндекс Музыки и системы. Для веб-расширения укажите версию браузера.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Как воспроизвести ошибку
+      description: Опишите шаги, что произошло и чего вы ожидали.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Логи и скриншоты
+      description: |
+        Для Android очень поможет live-лог с моментом сбоя. Начните запись в LogFox или через `adb logcat -v threadtime > fkc-live.log`, воспроизведите проблему, остановите запись и приложите файл. Если есть отчёт о вылете из F_ckCensor, приложите и его.
+
+        Перед публикацией уберите из лога личные данные и токены.

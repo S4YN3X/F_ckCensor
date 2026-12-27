@@ -1,0 +1,20 @@
+name: Предложить улучшение
+description: Идея для приложения, модуля или веб-расширения.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Запросы на добавление отдельных треков отправляйте через **«Сообщить о цензуре»** в меню ⋮ трека. В некоторых версиях этот пункт находится внутри **«Подменить трек»**.
+  - type: checkboxes
+    attributes:
+      label: Перед отправкой
+      options:
+        - label: Я предлагаю изменение в работе проекта.
+          required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Что улучшить
+      description: Расскажите, на какой платформе нужна функция и какую проблему она решит.
+    validations:
+      required: true
