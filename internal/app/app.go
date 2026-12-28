@@ -749,7 +749,7 @@ func playingReplaced(np *ipc.NowPlaying, hist []store.Entry) bool {
 			break
 		}
 		t := strings.ToLower(e.Title)
-		if !e.Failed && (t == title || strings.HasPrefix(t, title+" (")) {
+		if !e.Failed && !e.Original && (t == title || strings.HasPrefix(t, title+" (")) {
 			return true
 		}
 	}
