@@ -72,3 +72,32 @@ func TestHistoryCustomTrackTitle(t *testing.T) {
 		t.Error("диапазон своих треков")
 	}
 }
+
+func TestPlayingReplacedIgnoresOriginalAndFailed(t *testing.T) {
+	tempDataDir(t)
+	a := &App{store: store.Open(), listeners: map[int]func(){}, reachable: true}
+
+	// обычный трек: записывается в историю с Original: true и не должен помечаться как заменённый
+	a.YMSync(ipc.SyncRequest{NowPlaying: &ipc.NowPlaying{Title: "Original Track", Artist: "Artist", Playing: true, TrackID: "1"}})
+	if np := a.Snapshot().NowPlaying; np == nil || np.Replaced {
+		t.Fatalf("обычный трек не должен получать бейдж замены: %+v", np)
+	}
+
+	// неудачная замена: тоже не должна помечаться как заменённая
+	a.YMSync(ipc.SyncRequest{
+		Events:     []ipc.Event{{Type: "failed", TrackID: "2", Title: "Broken Track"}},
+		NowPlaying: &ipc.NowPlaying{Title: "Broken Track", Artist: "Artist", Playing: true, TrackID: "2"},
+	})
+	if np := a.Snapshot().NowPlaying; np == nil || np.Replaced {
+		t.Fatalf("неудачная замена не должна получать бейдж замены: %+v", np)
+	}
+
+	// реальная замена: даже если в NowPlaying не пришёл флаг Replaced, по истории определяется как заменённый
+	a.YMSync(ipc.SyncRequest{
+		Events:     []ipc.Event{{Type: "replaced", TrackID: "3", Title: "Replaced Track"}},
+		NowPlaying: &ipc.NowPlaying{Title: "Replaced Track", Artist: "Artist", Playing: true, TrackID: "3"},
+	})
+	if np := a.Snapshot().NowPlaying; np == nil || !np.Replaced {
+		t.Fatalf("заменённый трек должен получать бейдж замены: %+v", np)
+	}
+}
